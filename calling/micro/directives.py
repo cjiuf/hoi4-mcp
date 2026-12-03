@@ -111,6 +111,7 @@ def _run_front_tick(g, directive, dry_run=False):
         _stage_reserves,
         _update_captured_tracker,
         _width_attack,
+        spearhead_tactical_step,
     )
     enemy = directive["enemy_tag"]
     stance = directive.get("stance") or "balanced_attack"
@@ -292,6 +293,7 @@ def _run_front_tick(g, directive, dry_run=False):
                     "from_staging": True,
                 })
         abort = _abort_losing_attacks(g, st, directive, dry_run=dry_run)
+        spearhead = spearhead_tactical_step(g, st, directive, dry_run=dry_run)
     # 2026-11-06: the MCP child reached 9.9 GB RSS and was OOM-killed during a run.
     # The front tick builds several 13k-entry province dicts per call; CPython keeps
     # that arena. A periodic full collect keeps the child alive through a long war.
@@ -302,7 +304,8 @@ def _run_front_tick(g, directive, dry_run=False):
     return {
         "ok": bool(gaps.get("plugged_gaps") or attack.get("accepted_total")
                    or cycle.get("moved") or pin.get("pinned") or staged.get("staged")
-                   or fwd.get("moved") or hubfill.get("moved")),
+                   or fwd.get("moved") or hubfill.get("moved")
+                   or spearhead.get("orders")),
         "enemy": enemy, "stance": stance, "date": _game_date(g).get("text"),
         "border_provinces": len(st["border"]),
         "exempt_paratroopers": st.get("reserved_count", 0),
@@ -336,11 +339,12 @@ def _run_front_tick(g, directive, dry_run=False):
         "pins": pin.get("pins", []),
         "aborted": abort.get("aborted", 0),
         "cancelled": abort.get("cancelled", []),
+        "spearhead_orders": spearhead.get("orders", 0),
         "skipped": attack.get("skipped", []),
         "dry_run": bool(dry_run),
         "laws": {"hold": gaps, "org_cycle": cycle, "staging": staged,
                  "forward": fwd, "attack": attack, "pinning": pin, "abort": abort,
-                 "reserve_hubs": hubfill},
+                 "reserve_hubs": hubfill, "spearhead": spearhead},
     }
 
 

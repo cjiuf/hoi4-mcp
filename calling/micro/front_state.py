@@ -121,10 +121,16 @@ def _scan_country_locked(g, tag):
             _PEAK_STR[key] = r["str"]
         peak_org[t] = max(peak_org.get(t, 0.0), _PEAK_ORG[key])
         peak_str[t] = max(peak_str.get(t, 0.0), _PEAK_STR[key])
-    # 2026-11-10: paratroopers are idle by design and must never be treated as
-    # reserve by any land law.  The flag travels with the row so _front_state can
-    # drop them before a single law sees them.
+    # 2026-11-10 + P2.1: paratroopers AND spearhead/manual armies are isolated
+    # from normal line-filling laws. Carrying army_role/army_ptr/army_key lets
+    # spearhead_tactical_step reuse the same snapshot inside frontd's single thread.
     native_para = getattr(_dr.is_paradrop_division, "__module__", "") == "divreserve"
+    role_map = {}
+    if tag is None:
+        try:
+            role_map = _dr.protected_division_ptrs(g, tag=None) or {}
+        except Exception:
+            role_map = {}
     for r in out:
         try:
             if native_para and r["ptr"] in order_types:
@@ -135,6 +141,15 @@ def _scan_country_locked(g, tag):
                 _res, _why = _dr.is_paradrop_division(g, r["ptr"])
         except Exception:
             _res, _why = False, None
+        rm = role_map.get(int(r["ptr"]))
+        if rm:
+            r["army_role"] = rm["role"]
+            r["army_ptr"] = rm.get("army_ptr")
+            r["army_key"] = rm.get("army_key")
+            if not _res:
+                _res, _why = True, rm["reason"]
+        else:
+            r["army_role"] = "line_holder"
         r["reserved"] = bool(_res)
         r["reserved_reason"] = _why
     for r in out:
@@ -172,6 +187,12 @@ def _front_state(g, target_tag):
     # rows here (and not in each law) is the only way to cover all eight laws at
     # once: they all read ours / ours_by / staying / incoming.
     reserved_rows = [r for r in ours if r.get("reserved")]
+    spearhead_rows = [
+        r for r in reserved_rows
+        if r.get("army_role") == "spearhead"
+        and not str(r.get("reserved_reason") or "").startswith(("template:", "order:"))
+    ]
+    manual_rows = [r for r in reserved_rows if r.get("army_role") == "manual"]
     ours = [r for r in ours if not r.get("reserved")]
     ours_by, theirs_by = {}, {}
     for r in ours:
@@ -306,6 +327,7 @@ def _front_state(g, target_tag):
         "reserve_req": reserve_req, "capital_prov": capital_prov,
         "ours": ours, "theirs": theirs,
         "reserved": reserved_rows, "reserved_count": len(reserved_rows),
+        "spearhead_rows": spearhead_rows, "manual_rows": manual_rows,
         "ours_by": ours_by, "theirs_by": theirs_by,
         "staying": Counter(r["prov"] for r in ours if not r["moving"]),
         "incoming": Counter(r["path"][-1] for r in ours if r["path"]),

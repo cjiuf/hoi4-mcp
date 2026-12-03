@@ -959,7 +959,6 @@ def _enemies_from_armies(g, me_tag):
     A_COUNTRY = 0x1D8
     try:
         from game import _arr
-        from game import item_name
     except Exception:
         return []
     # tag for a country pointer
@@ -991,7 +990,6 @@ def _enemies_from_armies(g, me_tag):
     # saves), so go by geography: the enemy is the country that owns armies in
     # the provinces where OUR armies are.
     try:
-        from game import _arr
         our_provs = {}
         for a in _arr(p, g.country(me_tag).ptr, 0x290):
             try:

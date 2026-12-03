@@ -194,8 +194,16 @@ class BattleplanMixin:
             # 严禁把所有军（例如正守 FRA 马奇诺防线的 6 个军）一并抓来重排！只允许重排
             # 现有前线订单**本来就面向本敌国 enemy_tag** 的集团军；若没有任何空闲军也
             # 没有任何面向 enemy_tag 的军，明确拒绝并请调用方显式传 armies=[...]。
+            # P2.1 职责隔离：自动填线绝不触碰 role='spearhead' / 'manual' 的受保护集团军
+            import divreserve as _dr_bp
+            protected_armies = []
             busy = []
             for og in list(all_og):
+                _is_prot, _prot_why = _dr_bp.is_protected_army(self, og, co.tag)
+                if _is_prot and str(_prot_why or "").startswith("role:"):
+                    busy.append(og)
+                    protected_armies.append({"army": hex(og), "reason": _prot_why})
+                    continue
                 ords, spec_ords, res_set = _collect_special_reserved(og)
                 if not ords:
                     continue
@@ -225,6 +233,8 @@ class BattleplanMixin:
                     busy.append(og)
             free = [og for og in all_og if og not in busy]
             out["steps"]["armies_with_existing_orders"] = [hex(o) for o in busy]
+            if protected_armies:
+                out["steps"]["protected_armies"] = protected_armies
             if special_summary:
                 out["steps"]["armies_with_special_orders"] = special_summary
             # 2026-11-23 (复测 11 P1-2 加固): 即使集团军当前没有前线订单（free，例如刚
@@ -1122,3 +1132,35 @@ class BattleplanMixin:
         """One-shot: unassigned divisions -> armies -> front line -> offensive line -> execute."""
         return self._win_battleplans(enemy_tag, tag, force, wait_seconds,
                                      armies=armies, split=split)
+
+    # ------------------------------------------------------- P2.1 集团军角色与矛头任务
+    def set_army_role(self, orders_group, role, tag=None):
+        """为集团军设定职责标签（line_holder / spearhead / manual）并持久化防互抢。"""
+        import divreserve as _dr
+        return _dr.set_army_role(self, orders_group, role, tag=tag)
+
+    def army_roles(self, tag=None):
+        """纯只读查询当前国家的集团军角色与矛头任务列表。"""
+        import divreserve as _dr
+        return _dr.get_army_roles(self, tag=tag)
+
+    def set_spearhead_task(self, orders_group, target_enemy, target_provinces=None,
+                           mode="encircle", max_tiles=3, tag=None):
+        """设定矛头集团军的突破/割包任务（自动设为 spearhead 角色由 frontd 单线程调度）。"""
+        import divreserve as _dr
+        return _dr.set_spearhead_task(
+            self,
+            orders_group,
+            target_enemy,
+            target_provinces=target_provinces,
+            mode=mode,
+            max_tiles=max_tiles,
+            tag=tag,
+        )
+
+    def clear_spearhead_task(self, orders_group=None, reset_role=False, tag=None):
+        """清除矛头集团军任务（可选将角色恢复为 line_holder）。"""
+        import divreserve as _dr
+        return _dr.clear_spearhead_task(
+            self, orders_group=orders_group, reset_role=reset_role, tag=tag
+        )

@@ -587,7 +587,10 @@ def deploy_to_border(g, target_tag, orders_group=None, include_unassigned=True, 
     groups = g.order_groups(tag)["groups"]
     divs = _resolve_fn(g, None, orders_group, tag)
     import divreserve as _dr
-    divs, _para = _dr.filter_out(g, divs)
+    try:
+        divs, _para = _dr.filter_out(g, divs, tag=me_tag, include_army_roles=(orders_group is None))
+    except TypeError:
+        divs, _para = _dr.filter_out(g, divs)
     if not divs:
         return {"ok": False, "error": "no divisions", "target_tag": target_tag,
                 "exempt_paratroopers": len(_para)}

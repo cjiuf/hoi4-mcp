@@ -113,6 +113,7 @@ from micro.tactics import (
     _update_captured_tracker as _update_captured_tracker,
     _width_attack as _width_attack,
     _width_plan as _width_plan,
+    spearhead_tactical_step as spearhead_tactical_step,
 )
 
 __all__ = [
@@ -144,6 +145,7 @@ __all__ = [
     "move_divisions",
     "plug_border_gaps",
     "set_front_directive",
+    "spearhead_tactical_step",
     "tactical_front_tick",
     "wartime_status",
     "wartime_step",

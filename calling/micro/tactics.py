@@ -1113,3 +1113,294 @@ def _abort_losing_attacks(g, st, directive, dry_run=False):
         if not (r.get("path") and r["path"][-1] in st["enemy_provs"]):
             _DMG_HISTORY[(pid, r["ptr"])] = (r["org_damage"], raw_now)
     return {"ok": True, "aborted": sum(1 for x in rows if x.get("ok")), "cancelled": rows}
+
+
+def spearhead_tactical_step(g, st, directive=None, *, tag=None, dry_run=False, state_path=None):
+    """P2.1 单线程矛头突破/割包调度器（由 frontd 唯一线程调度，整合 doctrine 割包/宽度/堆叠算法）。
+
+    职责严格隔离：
+      - 仅操作在 `divreserve` 注册了 `role='spearhead'` 且绑定了当前敌国 `spearhead_task` 的集团军师；
+      - 绝不触碰 `line_holder`、`manual` 或伞兵师；
+      - 基于 P0 修好偏移的 `doctrine.py`（`find_pockets` / `find_cut` / `commit` 营级宽度 /
+        `attack_modifier` / `defender_modifier`）进行割包切口与集中突破规划。
+    """
+    import divreserve as _dr
+    import doctrine
+
+    target_enemy = str(st.get("target_tag") or "").upper()
+    if not target_enemy:
+        return {"ok": True, "orders": 0, "tasks": [], "note": "no target enemy"}
+
+    tasks = _dr.get_spearhead_tasks(
+        g, tag=tag, active_only=True, target_enemy=target_enemy, state_path=state_path
+    )
+    if not tasks:
+        return {"ok": True, "orders": 0, "tasks": [], "note": "no active spearhead task for %s" % target_enemy}
+
+    sp_rows = list(st.get("spearhead_rows") or ())
+    if not sp_rows:
+        return {"ok": True, "orders": 0, "tasks": [], "note": "no spearhead divisions present"}
+
+    # 构造仅针对当前战区的 doctrine.Theatre（复用 st 的地图与控制图，避免重复读内存）
+    try:
+        th = doctrine.Theatre(
+            g,
+            [target_enemy],
+            controllers=st.get("owners"),
+            adj=st.get("adj"),
+            ptype=st.get("ptype"),
+            terrain=st.get("terrain"),
+        )
+    except Exception:
+        th = None
+
+    already_pocketed = set()
+    if th is not None:
+        try:
+            already_pocketed = {d for pk in doctrine.find_pockets(th) for d in pk.get("divisions", ())}
+        except Exception:
+            already_pocketed = set()
+
+    # 汇总全部矛头师的快速索引（按 army_key / army_ptr）
+    rows_by_ptr = {int(r["ptr"]): r for r in sp_rows}
+    errbuf = None
+    if not dry_run:
+        errbuf = _alloc_errbuf(g)
+        _reset_errbuf(g.p, errbuf)
+
+    task_reports = []
+    total_orders = 0
+    used_divs = set()
+
+    def _div_power(d_ptr):
+        r = rows_by_ptr.get(int(d_ptr))
+        if not r:
+            return 1.0
+        return max(0.05, float(r.get("org_pct") or 0.0) * float(r.get("str") or 1.0))
+
+    for task in tasks:
+        t_key = str(task.get("key") or "")
+        t_ptr = str(task.get("ptr") or "").lower()
+        t_mode = str(task.get("mode") or "encircle").lower()
+        max_tiles = max(1, min(4, int(task.get("max_tiles") or 3)))
+        explicit_targets = [int(x) for x in (task.get("target_provinces") or ()) if int(x) in st.get("enemy_provs", ())]
+
+        # 筛选属于本矛头任务的就绪师
+        my_sp = []
+        for r in sp_rows:
+            if int(r["ptr"]) in used_divs:
+                continue
+            rk = str(r.get("army_key") or "")
+            rp = hex(int(r["army_ptr"])).lower() if r.get("army_ptr") else ""
+            if (t_key and rk == t_key) or (t_ptr and rp == t_ptr):
+                my_sp.append(r)
+
+        ready = [
+            r for r in my_sp
+            if not r.get("moving")
+            and r.get("prov") is not None
+            and float(r.get("org_pct") or 0.0) >= 0.45
+            and float(r.get("str_pct") or 0.0) >= 0.55
+            and int(r.get("oos") or 0) < 3
+        ]
+        if not ready:
+            task_reports.append({
+                "army_key": t_key,
+                "mode": t_mode,
+                "ready_divisions": 0,
+                "total_divisions": len(my_sp),
+                "moves": [],
+                "status": "no_ready_divisions",
+            })
+            continue
+
+        # 目标省选取：显式目标优先；否则调用 doctrine.find_cut() 搜割包切口
+        cut_info = None
+        target_tiles = list(explicit_targets)
+        if not target_tiles and th is not None:
+            try:
+                cut_info = doctrine.find_cut(th, already_pocketed, max_tiles=max_tiles)
+            except Exception:
+                cut_info = None
+            if cut_info and cut_info.get("tiles"):
+                target_tiles = sorted(int(q) for q in cut_info["tiles"])
+
+        # 若既无显式目标又暂未发现割包切口，则从当前矛头相邻的敌省中按敌守军最少选突破口
+        if not target_tiles:
+            cand_adj = []
+            for r in ready:
+                for nb in st["adj"].get(r["prov"], ()):
+                    if nb in st.get("enemy_provs", ()):
+                        n_def = len(st.get("theirs_by", {}).get(nb, ()))
+                        cand_adj.append((n_def, nb))
+            if cand_adj:
+                cand_adj.sort()
+                target_tiles = [cand_adj[0][1]]
+
+        moves = []
+        chosen_summary = []
+        for tile in target_tiles[:max_tiles]:
+            adj_ready = [
+                r for r in ready
+                if int(r["ptr"]) not in used_divs and tile in st["adj"].get(r["prov"], ())
+            ]
+            if adj_ready:
+                cand_ptrs = [int(r["ptr"]) for r in adj_ready]
+                if th is not None:
+                    # 临时把本矛头师位置同步到 th.div_prov，兼容 mock 或增量帧
+                    for r in adj_ready:
+                        th.div_prov[int(r["ptr"])] = int(r["prov"])
+                    chosen_ptrs, width_used, dirs_used = doctrine.commit(th, tile, cand_ptrs, _div_power)
+                    if not chosen_ptrs:
+                        chosen_ptrs = cand_ptrs[:min(4, len(cand_ptrs))]
+                    launch_set = {rows_by_ptr[d]["prov"] for d in chosen_ptrs if d in rows_by_ptr}
+                    amult, _ = doctrine.attack_modifier(th, tile, launch_set, len(chosen_ptrs))
+                    dmult, _ = doctrine.defender_modifier(th, tile, already_pocketed)
+                else:
+                    chosen_ptrs = cand_ptrs[:min(4, len(cand_ptrs))]
+                    width_used = len(chosen_ptrs) * 20.0
+                    dirs_used = len({rows_by_ptr[d]["prov"] for d in chosen_ptrs if d in rows_by_ptr})
+                    amult, dmult = 1.0, 1.0
+
+                our_pow = sum(_div_power(d) for d in chosen_ptrs) * amult
+                defs_rows = st.get("theirs_by", {}).get(tile, ())
+                their_pow = sum(
+                    max(0.05, float(x.get("org_pct") or 0.5) * float(x.get("str") or 1.0))
+                    for x in defs_rows
+                ) * dmult
+                ratio = (our_pow / their_pow) if their_pow > 0 else 99.0
+                min_ratio = 0.95 if (t_mode == "encircle" and (cut_info or explicit_targets)) else 1.15
+
+                if ratio < min_ratio:
+                    chosen_summary.append({
+                        "target": tile,
+                        "status": "hold_ratio_too_low",
+                        "ratio": round(ratio, 2),
+                        "min_ratio": min_ratio,
+                        "width": round(float(width_used), 1),
+                        "directions": int(dirs_used),
+                    })
+                    continue
+
+                for d_ptr in chosen_ptrs:
+                    r = rows_by_ptr[d_ptr]
+                    used_divs.add(d_ptr)
+                    if dry_run:
+                        moves.append({
+                            "kind": "spearhead_attack",
+                            "division": hex(d_ptr),
+                            "from": r["prov"],
+                            "to": tile,
+                            "ratio": round(ratio, 2),
+                            "width": round(float(width_used), 1),
+                            "ok": True,
+                            "dry_run": True,
+                        })
+                        r["moving"] = True
+                        total_orders += 1
+                    else:
+                        ok, cmd, planned, err, fb = _run_move(
+                            g, d_ptr, tile, FLAG_SETS["attack"], errbuf
+                        )
+                        moves.append({
+                            "kind": "spearhead_attack",
+                            "division": hex(d_ptr),
+                            "from": r["prov"],
+                            "to": tile,
+                            "ratio": round(ratio, 2),
+                            "ok": ok,
+                            "command": hex(cmd) if cmd else None,
+                            "error": err,
+                            "fallback": fb,
+                        })
+                        if ok:
+                            r["moving"] = True
+                            total_orders += 1
+                chosen_summary.append({
+                    "target": tile,
+                    "status": "attacked",
+                    "committed": len(chosen_ptrs),
+                    "ratio": round(ratio, 2),
+                    "width": round(float(width_used), 1),
+                    "directions": int(dirs_used),
+                })
+            else:
+                # 矛头师不在目标省旁：寻找紧邻 tile 的友方出发省，沿陆路向出发点集结（<=4 跳）
+                launch_cands = [
+                    nb for nb in st["adj"].get(tile, ())
+                    if _own_or_held(st, nb) and st["ptype"].get(nb) == "land"
+                ]
+                if not launch_cands:
+                    continue
+                staged_cnt = 0
+                for r in ready:
+                    if int(r["ptr"]) in used_divs or staged_cnt >= 4:
+                        break
+                    best_dst = None
+                    best_hops = 99
+                    for lp in launch_cands:
+                        path = _land_path(g, r["prov"], lp, st["owners"], st["own_tags"])
+                        if path is not None and 0 < len(path) <= 4 and len(path) < best_hops:
+                            best_hops = len(path)
+                            best_dst = lp
+                    if best_dst is None:
+                        continue
+                    used_divs.add(int(r["ptr"]))
+                    staged_cnt += 1
+                    if dry_run:
+                        moves.append({
+                            "kind": "spearhead_stage",
+                            "division": hex(r["ptr"]),
+                            "from": r["prov"],
+                            "to": best_dst,
+                            "towards": tile,
+                            "hops": best_hops,
+                            "ok": True,
+                            "dry_run": True,
+                        })
+                        r["moving"] = True
+                        total_orders += 1
+                    else:
+                        ok, cmd, planned, err, fb = _run_move(
+                            g, int(r["ptr"]), best_dst, FLAG_SETS["move"], errbuf
+                        )
+                        moves.append({
+                            "kind": "spearhead_stage",
+                            "division": hex(r["ptr"]),
+                            "from": r["prov"],
+                            "to": best_dst,
+                            "towards": tile,
+                            "hops": best_hops,
+                            "ok": ok,
+                            "command": hex(cmd) if cmd else None,
+                            "error": err,
+                            "fallback": fb,
+                        })
+                        if ok:
+                            r["moving"] = True
+                            total_orders += 1
+                if staged_cnt:
+                    chosen_summary.append({
+                        "target": tile,
+                        "status": "staging",
+                        "staged": staged_cnt,
+                    })
+
+        task_reports.append({
+            "army_key": t_key,
+            "mode": t_mode,
+            "ready_divisions": len(ready),
+            "total_divisions": len(my_sp),
+            "target_tiles": target_tiles,
+            "cut_trapped": int(cut_info["trapped"]) if cut_info else 0,
+            "summary": chosen_summary,
+            "moves": moves,
+            "status": "executed" if moves else "idle",
+        })
+
+    return {
+        "ok": True,
+        "orders": total_orders,
+        "tasks": task_reports,
+        "dry_run": bool(dry_run),
+    }

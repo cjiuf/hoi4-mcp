@@ -1152,6 +1152,7 @@ def design_equipment(
     tag: Optional[str] = None,
     db: Optional[Dict[str, Any]] = None,
     skip_static_validation: bool = False,
+    _v_full_cache: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """自由定制并创建装备变体（完整三层门禁 + 回读三态核验）。
 
@@ -1191,9 +1192,13 @@ def design_equipment(
             "error": f"{c.tag} 尚未解锁可设计底盘 {chassis!r}",
         }
 
-    # 采集本国变体里所有已经出现过的模块（兼容特殊历史开局赠送模块）
-    v_full = equipment_variants(
-        g, c.tag, include_obsolete=True, include_blank_chassis=True, designable_only=True
+    # 采集本国变体里所有已经出现过的模块（兼容特殊历史开局赠送模块）；复用调用方预扫结果避免重复扫描
+    v_full = (
+        _v_full_cache
+        if isinstance(_v_full_cache, dict) and "variants" in _v_full_cache
+        else equipment_variants(
+            g, c.tag, include_obsolete=True, include_blank_chassis=True, designable_only=True
+        )
     )
     known_mods = {
         mk for row in (v_full.get("variants") or ())
@@ -1293,11 +1298,15 @@ def design_equipment(
     before_active = set(_arr(p, ps, O.PS_VARIANTS_ACTIVE))
     before_all = set(_arr(p, ps, O.PS_VARIANTS_ALL))
 
-    # 收集同底盘旧的非过时命名/现役变体（用于新建成功后的 mark_old_obsolete）
+    # 收集同底盘旧的非过时命名设计（绝不把空白父底盘标为过时，以免影响后续继续作为父模板）
     old_same_chassis = []
     if mark_old_obsolete:
         for row in v_full.get("variants") or ():
-            if row["chassis"] == chassis and not row["is_obsolete"]:
+            if (
+                row["chassis"] == chassis
+                and not row["is_obsolete"]
+                and not row.get("is_blank_chassis")
+            ):
                 old_same_chassis.append(row["handle"])
 
     pipe = _wp.WinCommandPipeline(g, require_exact_version=True, only_if_live=True)
@@ -1424,63 +1433,67 @@ def design_equipment_preset(
     db: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """一键老手蓝图预设（含科技自适应降级裁剪 + XP/属性预览 + 实机三态闭环）。"""
-    c = g._c(tag)
-    db = db or _DM.load_design_db()
-    techs = set(g.researched(c.tag) or ())
-    v_full = equipment_variants(
-        g, c.tag, include_obsolete=True, include_blank_chassis=True, designable_only=True
-    )
+    from api import enter_read_scope
 
-    avail_chassis = set()
-    parent_mods: Dict[str, Dict[str, str]] = {}
-    parent_ups: Dict[str, Dict[str, int]] = {}
-    known_mods = set()
-    for row in v_full.get("variants") or ():
-        ck = row["chassis"]
-        avail_chassis.add(ck)
-        for mk in (row.get("modules") or {}).values():
-            known_mods.add(mk)
-        if row.get("is_blank_chassis") or ck not in parent_mods:
-            parent_mods[ck] = dict(row.get("modules") or {})
-            parent_ups[ck] = dict(row.get("upgrades") or {})
+    with enter_read_scope(g):
+        c = g._c(tag)
+        db = db or _DM.load_design_db()
+        techs = set(g.researched(c.tag) or ())
+        v_full = equipment_variants(
+            g, c.tag, include_obsolete=True, include_blank_chassis=True, designable_only=True
+        )
 
-    resolved = _DM.resolve_preset(
-        preset,
-        techs,
-        available_chassis=avail_chassis,
-        parent_modules_by_chassis=parent_mods,
-        parent_upgrades_by_chassis=parent_ups,
-        custom_name=name,
-        db=db,
-        known_active_modules=known_mods,
-    )
-    if not resolved.get("ok"):
-        return {
-            "ok": False,
-            "status": "rejected",
-            "blocked_by": "preset_unavailable",
-            "preset": preset,
-            "tag": c.tag,
-            "chassis": resolved.get("chassis"),
-            "adaptations": resolved.get("adaptations") or [],
-            "errors": resolved.get("errors") or [],
-            "error": resolved.get("error") or "; ".join(resolved.get("errors") or ["预设不可用"]),
-        }
+        avail_chassis = set()
+        parent_mods: Dict[str, Dict[str, str]] = {}
+        parent_ups: Dict[str, Dict[str, int]] = {}
+        known_mods = set()
+        for row in v_full.get("variants") or ():
+            ck = row["chassis"]
+            avail_chassis.add(ck)
+            for mk in (row.get("modules") or {}).values():
+                known_mods.add(mk)
+            if row.get("is_blank_chassis") or ck not in parent_mods:
+                parent_mods[ck] = dict(row.get("modules") or {})
+                parent_ups[ck] = dict(row.get("upgrades") or {})
 
-    res = design_equipment(
-        g,
-        chassis=resolved["chassis"],
-        name=resolved["name"],
-        modules=resolved["modules"],
-        upgrades=resolved.get("upgrades"),
-        mark_old_obsolete=mark_old_obsolete,
-        auto_produce=auto_produce,
-        dry_run=dry_run,
-        probe_can_execute=probe_can_execute,
-        tag=c.tag,
-        db=db,
-    )
-    res["preset"] = preset
-    res["preset_title"] = resolved.get("title")
-    res["adaptations"] = resolved.get("adaptations") or []
-    return res
+        resolved = _DM.resolve_preset(
+            preset,
+            techs,
+            available_chassis=avail_chassis,
+            parent_modules_by_chassis=parent_mods,
+            parent_upgrades_by_chassis=parent_ups,
+            custom_name=name,
+            db=db,
+            known_active_modules=known_mods,
+        )
+        if not resolved.get("ok"):
+            return {
+                "ok": False,
+                "status": "rejected",
+                "blocked_by": "preset_unavailable",
+                "preset": preset,
+                "tag": c.tag,
+                "chassis": resolved.get("chassis"),
+                "adaptations": resolved.get("adaptations") or [],
+                "errors": resolved.get("errors") or [],
+                "error": resolved.get("error") or "; ".join(resolved.get("errors") or ["预设不可用"]),
+            }
+
+        res = design_equipment(
+            g,
+            chassis=resolved["chassis"],
+            name=resolved["name"],
+            modules=resolved["modules"],
+            upgrades=resolved.get("upgrades"),
+            mark_old_obsolete=mark_old_obsolete,
+            auto_produce=auto_produce,
+            dry_run=dry_run,
+            probe_can_execute=probe_can_execute,
+            tag=c.tag,
+            db=db,
+            _v_full_cache=v_full,
+        )
+        res["preset"] = preset
+        res["preset_title"] = resolved.get("title")
+        res["adaptations"] = resolved.get("adaptations") or []
+        return res

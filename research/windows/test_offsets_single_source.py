@@ -71,6 +71,12 @@ check("offsets_win 装备设计器 PE 1.19.5.0 实证偏移完整一致",
       and OW.DESIGN_VT_RENAME == 0x2A9D670
       and OW.VARIANT_VT == 0x29CE250
       and OW.DESIGN_VT_MODULE == 0x29B5DD0)
+check("offsets_win P2 产线实时效率与联队目标空域 PE 1.19.5.0 实证偏移一致",
+      OW.ML_EFFICIENCY_ARR == 0xC0
+      and OW.ML_EFFICIENCY_Q15_SCALE == 32768
+      and OW.AIR_WING_TARGET_REGION_PTR == 0xC0
+      and OW.AIR_STRAT_REGION_VT == 0x29EA078
+      and OW.AIR_STRAT_REGION_ID == 0x58)
 
 # 3. profile_1.19.5.0.json 全部 56 个 anchors 与 offsets_win 一一对应无冲突
 prof = json.loads(

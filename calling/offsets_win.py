@@ -653,6 +653,9 @@ AIR_WING_BUSY_0x79 = 0x79           # CAirWing 忙碌/转移标志 (0=就绪)
 AIR_WING_PLANES = 0x7C
 AIR_WING_MISSION = 0xA0
 AIR_WING_MISSION_ON = 0xA4
+AIR_WING_TARGET_REGION_PTR = 0xC0   # CAirWing + 0xC0 -> CStrategicRegion* (未指派目标空域时为 0, 2026-12-03 活档实证)
+AIR_STRAT_REGION_VT = 0x29EA078     # CStrategicRegion 主虚表 RVA (2026-12-03 活档实证)
+AIR_STRAT_REGION_ID = 0x58          # CStrategicRegion + 0x58 -> i32 战略空域 ID (2026-12-03 活档实证)
 AIR_WING_RANGE = 0x500              # CAirWing + 0x500 i64 航程固定点 (/100000.0 km, 0xCAA200 实证)
 # 2026-11-26 (PE 1.19.5.0 CStratAirTransferCommand 反汇编实证):
 #   vt=0x2A96CA8, ctor=0x19CCCF0, clone=0x19CF3F0 (size 0x48), CanExecute=0x19D4CC0, Execute=0x19D2090
@@ -760,7 +763,9 @@ ML_FACTORIES = 0x18
 ML_UNIT_COST = 0x28
 ML_OUTPUT = 0x30
 ML_EFF_COST = 0x38
-ML_MAX_EFFICIENCY = 0xC8
+ML_EFFICIENCY_ARR = 0xC0            # CMilitaryProductionLine + 0xC0 CPdxArray<CFixedPoint15> 各槽实时生产效率 (2026-12-03 活档实证)
+ML_EFFICIENCY_Q15_SCALE = 32768     # Q15 百分比刻度: val / 32768.0 = 百分数(如 82.72%), val / 3276800.0 = 比例
+ML_MAX_EFFICIENCY = 0xC8            # 海军产线为单舰船坞硬上限(5/10/15); 军工产线为效率数组 cap=150 (保留兼容)
 ML_VARIANT = 0x88
 ML_TOTAL_PRODUCED = 0xF8
 BL_OWNER = 0x20

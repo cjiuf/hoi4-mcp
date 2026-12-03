@@ -1243,3 +1243,34 @@ class BattleplanOrdersMixin:
             ok, err = res
             return {"ok": bool(ok), "error": err or ""}
         return res
+
+    # ------------------------------------------------------- P2.2 空降突袭状态机
+    def arm_paradrop_assault(self, orders_group, target_province, target_enemy,
+                             source_province=None, air_region=None,
+                             min_air_superiority=0.70, min_transport_planes=50,
+                             auto_transfer_transport=False, tag=None, dry_run=False):
+        """授权筹备空降突袭任务，进入 ARMED 状态由 turnloop 自动在开战+制空就绪同帧触发并强制停表。"""
+        import paradrop_sm as _psm
+        return _psm.arm_paradrop_assault(
+            self,
+            orders_group,
+            target_province,
+            target_enemy,
+            source_province=source_province,
+            air_region=air_region,
+            min_air_superiority=min_air_superiority,
+            min_transport_planes=min_transport_planes,
+            auto_transfer_transport=auto_transfer_transport,
+            tag=tag,
+            dry_run=dry_run,
+        )
+
+    def disarm_paradrop_assault(self, reason="manual_disarm", tag=None):
+        """取消当前待命的空降突袭状态机任务。"""
+        import paradrop_sm as _psm
+        return _psm.disarm_paradrop_assault(self, tag=tag, reason=reason)
+
+    def paradrop_assault_status(self, tag=None):
+        """纯只读查询当前空降突袭状态机状态与实时就绪度。"""
+        import paradrop_sm as _psm
+        return _psm.paradrop_assault_status(self, tag=tag)

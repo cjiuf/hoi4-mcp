@@ -605,12 +605,18 @@ class RageMicro:
             self._stop.wait(self.poll if self.daily else self.interval)
 
     def start(self):
-        if self._thread and self._thread.is_alive():
-            return False
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name="rage-micro")
-        self._thread.start()
-        return True
+        """[已废弃 — P2.1] 禁止启动第二条独立微操写线程。
+
+        所有陆战填线与矛头割包微操已统一收敛至 `frontd` 唯一单线程调度
+        （`calling/micro/tactics.py::spearhead_tactical_step` + `divreserve` 角色隔离），
+        消除双线程并发抢师与命令队列竞态。本类仅保留只读诊断 `decide()` / `status()` 兼容。
+        """
+        self._stop.set()
+        self.stats["last_reason"] = (
+            "deprecated: independent ragemicro thread disabled; "
+            "use set_army_role/set_spearhead_task via frontd single-thread scheduler"
+        )
+        return False
 
     def stop(self):
         self._stop.set()

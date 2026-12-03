@@ -506,6 +506,13 @@ class _FakeMem:
     def i64(self, a: int) -> int:
         return struct.unpack("<q", self.read(a, 8))[0]
 
+    def stdstring(self, a: int) -> str:
+        n = self.u64(a + 16)
+        if not (0 < n < 512):
+            return ""
+        raw = self.read(a, n) if n <= 15 else self.read(self.u64(a), n)
+        return raw.decode("utf-8", "replace")
+
 
 def _write_fake_str(mem: _FakeMem, addr: int, s: str):
     raw = s.encode("utf-8")
@@ -1128,6 +1135,134 @@ class TestVariantDesigner(unittest.TestCase):
         self.assertEqual(res_fast["count"], 1)
         self.assertEqual(res_fast["variants"][0]["chassis"], "medium_tank_chassis_1")
         self.assertEqual(len(res_fast["variants"][0]["modules"]), 4)
+
+    def test_18_mark_old_obsolete_preserves_blank_chassis_and_preset_single_scan(self):
+        import win_pipeline as WP
+        # 场景：同底盘有 1 个空白父底盘 (handle=[70, 1001], is_blank_chassis=True)
+        # 与 1 个旧命名变体 (handle=[70, 1002], name='Pz Old', is_blank_chassis=False)
+        mem, g, ctx = _setup_fake_live_env(army_xp=100.0)
+        old_named = mem.alloc_raw(0x4A0)
+        mem.write(old_named, struct.pack("<Q", mem.base + OW.VARIANT_VT))
+        mem.write(old_named + OW.VARIANT_HANDLE, struct.pack("<II", 70, 1002))
+        mem.write(old_named + O.EV_TYPE_ID, struct.pack("<i", 20330))
+        mem.write(old_named + OW.VARIANT_OWNER_TAG, struct.pack("<i", 1))
+        _write_fake_str(mem, old_named + OW.VARIANT_NAME, "Pz Old")
+        mem.write(old_named + OW.VARIANT_EQ_TYPE, struct.pack("<Q", ctx["et"]))
+        mem.write(old_named + OW.VARIANT_PARENT, struct.pack("<Q", ctx["pvar"]))
+        mem.write(old_named + OW.VARIANT_OBSOLETE, bytes([0]))
+        _write_fake_pdx_arr(mem, ctx["ps"] + O.PS_VARIANTS_ACTIVE, struct.pack("<QQ", ctx["pvar"], old_named), 2)
+        _write_fake_pdx_arr(mem, ctx["ps"] + O.PS_VARIANTS_ALL, struct.pack("<QQ", ctx["pvar"], old_named), 2)
+
+        def _fake_post(_self, _cmd, **_kw):
+            nv = mem.alloc_raw(0x4A0)
+            mem.write(nv, struct.pack("<Q", mem.base + OW.VARIANT_VT))
+            mem.write(nv + OW.VARIANT_HANDLE, struct.pack("<II", 70, 5099))
+            mem.write(nv + O.EV_TYPE_ID, struct.pack("<i", 20330))
+            mem.write(nv + OW.VARIANT_OWNER_TAG, struct.pack("<i", 1))
+            _write_fake_str(mem, nv + OW.VARIANT_NAME, "Pz IV Soft-38")
+            mem.write(nv + OW.VARIANT_EQ_TYPE, struct.pack("<Q", ctx["et"]))
+            mem.write(nv + OW.VARIANT_PARENT, struct.pack("<Q", ctx["pvar"]))
+            mem.write(nv + OW.VARIANT_OBSOLETE, bytes([0]))
+            _write_fake_pdx_arr(
+                mem, ctx["ps"] + O.PS_VARIANTS_ACTIVE,
+                struct.pack("<QQQ", ctx["pvar"], old_named, nv), 3,
+            )
+            _write_fake_pdx_arr(
+                mem, ctx["ps"] + O.PS_VARIANTS_ALL,
+                struct.pack("<QQQ", ctx["pvar"], old_named, nv), 3,
+            )
+            return {"posted": 1, "drained": True}
+
+        obsoleted_handles = []
+        eq_scan_calls = [0]
+        orig_eq_vars = VW.equipment_variants
+
+        def _counting_eq_vars(*a, **kw):
+            eq_scan_calls[0] += 1
+            return orig_eq_vars(*a, **kw)
+
+        with mock.patch("cmdwin.alloc", side_effect=lambda _g, sz: mem.alloc_raw(sz)), \
+             mock.patch.object(WP.WinCommandPipeline, "attach_fake_vtable", return_value=0), \
+             mock.patch.object(WP.WinCommandPipeline, "can_exec", return_value=True), \
+             mock.patch.object(WP.WinCommandPipeline, "post_drained", _fake_post), \
+             mock.patch.object(VW, "equipment_variants", side_effect=_counting_eq_vars), \
+             mock.patch.object(
+                 VW, "set_variant_obsolete",
+                 side_effect=lambda _g, h, **_k: (obsoleted_handles.append(h), {"ok": True, "handle": h})[1],
+             ):
+            res = VW.design_equipment_preset(
+                g,
+                "med_tank_soft_1938",
+                mark_old_obsolete=True,
+                dry_run=False,
+                tag="GER",
+                db=self.db,
+            )
+
+        self.assertTrue(res["ok"], res)
+        # 仅淘汰旧命名变体 [70, 1002]，严禁把空白父底盘 [70, 1001] 标过时！
+        self.assertEqual(obsoleted_handles, [[70, 1002]])
+        # design_equipment_preset 复用 v_full，仅扫描 1 次 equipment_variants
+        self.assertEqual(eq_scan_calls[0], 1)
+
+    def test_19_production_lines_exposes_variant_name_and_efficiency(self):
+        from types import SimpleNamespace
+        from domains.economy import EconomyMixin
+
+        mem = _FakeMem()
+        ps = mem.alloc_raw(0x200)
+        line = mem.alloc_raw(0x120)
+        var = mem.alloc_raw(0x100)
+        eff_buf = mem.alloc_raw(150 * 8)
+
+        # 构造 CEquipmentVariant：type_id=17000, name="Pz IV Soft-38", handle={70, 5367}
+        mem.write(var + O.EV_TYPE_ID, struct.pack("<i", 17000))
+        mem.write(var + OW.VARIANT_HANDLE, struct.pack("<II", 70, 5367))
+        _write_fake_str(mem, var + OW.VARIANT_NAME, "Pz IV Soft-38")
+
+        # 构造 5 个工厂槽位实时效率（前 3 槽 80%、后 2 槽 60% -> 5 厂平均 = 72.0%）
+        q80 = int(round(80.0 * OW.ML_EFFICIENCY_Q15_SCALE))
+        q60 = int(round(60.0 * OW.ML_EFFICIENCY_Q15_SCALE))
+        mem.write(eff_buf, struct.pack("<5q", q80, q80, q80, q60, q60))
+
+        # 构造 CMilitaryProductionLine
+        mem.write(line, struct.pack("<Q", mem.base + O.VT_MIL_LINE))
+        mem.write(line + O.ML_VARIANT, struct.pack("<Q", var))
+        mem.write(line + O.ML_FACTORIES, struct.pack("<i", 5))
+        mem.write(line + O.ML_UNIT_COST, struct.pack("<q", 12 * O.FIXED))
+        mem.write(line + O.ML_OUTPUT, struct.pack("<q", 18 * O.FIXED))
+        mem.write(line + O.ML_EFF_COST, struct.pack("<q", 4 * O.FIXED))
+        mem.write(line + O.ML_EFFICIENCY_ARR, struct.pack("<Qii", eff_buf, 150, 150))
+        mem.write(line + O.ML_PRIORITY, struct.pack("<i", 1))
+        _write_fake_pdx_arr(mem, ps + O.PS_LINES, struct.pack("<Q", line), 1)
+
+        co_ptr = mem.alloc_raw(0x1000)
+        mem.write(co_ptr + O.CO_PRODUCTION_STATUS, struct.pack("<Q", ps))
+
+        class _FakeEcoGame(EconomyMixin):
+            def __init__(self):
+                self.p = mem
+                self._eq_by_id = {17000: "medium_tank_chassis_1"}
+                self._eq_by_name = {"medium_tank_chassis_1": 17000}
+
+            def _c(self, tag=None):
+                return SimpleNamespace(ptr=co_ptr, tag="GER")
+
+            def _rs_tag_key(self, tag=None):
+                return "GER"
+
+            def handle_of(self, ptr):
+                t, i = struct.unpack("<ii", mem.read(ptr + 0x08, 8))
+                return {"type": t, "id": i}
+
+        rows = _FakeEcoGame().production_lines("GER", include_obsolete=False)
+        self.assertEqual(len(rows), 1)
+        r0 = rows[0]
+        self.assertEqual(r0["equipment"], "medium_tank_chassis_1")
+        self.assertEqual(r0["variant_name"], "Pz IV Soft-38")
+        self.assertEqual(r0["variant_handle"], [70, 5367])
+        self.assertAlmostEqual(r0["efficiency"], 0.72, places=4)
+        self.assertAlmostEqual(r0["efficiency_pct"], 72.0, places=2)
 
 
 if __name__ == "__main__":

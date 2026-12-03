@@ -1213,7 +1213,7 @@ class HousekeepMixin:
                     for tgt in cur_groups:
                         og_ptr = int(tgt["ptr"], 16)
                         try:
-                            if _dr.army_is_paradrop(self, og_ptr)[0]:
+                            if _dr.is_protected_army(self, og_ptr, tag)[0]:
                                 continue
                         except Exception:
                             pass
@@ -1293,7 +1293,7 @@ class HousekeepMixin:
                         continue
                     _ogp = int(_g["ptr"], 16)
                     try:
-                        if _dr.army_is_paradrop(self, _ogp)[0]:
+                        if _dr.is_protected_army(self, _ogp, tag)[0]:
                             continue
                     except Exception:
                         pass

@@ -64,7 +64,12 @@ ALLOWED_ACTIONS = {
     "reset_battleplans",
     "army_battleplan",
     "offensive_line",
+    "set_army_role",
+    "set_spearhead_task",
+    "clear_spearhead_task",
     "paradrop",
+    "arm_paradrop_assault",
+    "disarm_paradrop_assault",
     "air_mission",
     "air_transfer",
     "naval_mission",
@@ -196,15 +201,26 @@ ACTION_SPECS = {
     },
     "upgrade_production": {
         "required": ("line", "equipment"),
-        "optional": ("dry_run",),
+        "optional": ("dry_run", "smooth_transition", "efficiency_threshold", "ramp_factories"),
         "aliases": {"line_index": "line"},
-        "types": {"line": "nonneg_int", "equipment": "str", "dry_run": "bool"},
+        "types": {
+            "line": "nonneg_int",
+            "equipment": "str",
+            "dry_run": "bool",
+            "smooth_transition": "bool",
+            "efficiency_threshold": "float",
+            "ramp_factories": "pos_int",
+        },
     },
     "rebalance_production": {
         "required": (),
-        "optional": ("dry_run", "min_factories_per_line"),
+        "optional": ("dry_run", "min_factories_per_line", "smooth_transition"),
         "aliases": {},
-        "types": {"dry_run": "bool", "min_factories_per_line": "nonneg_int"},
+        "types": {
+            "dry_run": "bool",
+            "min_factories_per_line": "nonneg_int",
+            "smooth_transition": "bool",
+        },
     },
     "create_production_line": {
         "required": ("equipment",),
@@ -406,6 +422,38 @@ ACTION_SPECS = {
             "enabled": "bool",
         },
     },
+    "set_army_role": {
+        "required": ("orders_group", "role"),
+        "optional": (),
+        "aliases": {"army": "orders_group"},
+        "types": {"orders_group": "int_or_str", "role": "str"},
+        "enums": {"role": ("line_holder", "spearhead", "manual")},
+    },
+    "set_spearhead_task": {
+        "required": ("orders_group", "target_enemy"),
+        "optional": ("target_provinces", "mode", "max_tiles"),
+        "aliases": {
+            "army": "orders_group",
+            "enemy": "target_enemy",
+            "enemy_tag": "target_enemy",
+            "target": "target_enemy",
+            "provinces": "target_provinces",
+        },
+        "types": {
+            "orders_group": "int_or_str",
+            "target_enemy": "str",
+            "target_provinces": "list_int",
+            "mode": "str",
+            "max_tiles": "pos_int",
+        },
+        "enums": {"mode": ("encircle", "breakthrough")},
+    },
+    "clear_spearhead_task": {
+        "required": (),
+        "optional": ("orders_group", "reset_role"),
+        "aliases": {"army": "orders_group"},
+        "types": {"orders_group": "int_or_str", "reset_role": "bool"},
+    },
     "paradrop": {
         "required": ("orders_group", "target"),
         "optional": ("source", "divisions", "order_id", "confirm", "dry_run", "replace_existing", "allow_duplicate"),
@@ -421,6 +469,41 @@ ACTION_SPECS = {
             "replace_existing": "bool",
             "allow_duplicate": "bool",
         },
+    },
+    "arm_paradrop_assault": {
+        "required": ("orders_group", "target_province", "target_enemy"),
+        "optional": (
+            "source_province",
+            "air_region",
+            "min_air_superiority",
+            "min_transport_planes",
+            "auto_transfer_transport",
+            "dry_run",
+        ),
+        "aliases": {
+            "army": "orders_group",
+            "target": "target_province",
+            "source": "source_province",
+            "enemy": "target_enemy",
+            "enemy_tag": "target_enemy",
+        },
+        "types": {
+            "orders_group": "int_or_str",
+            "target_province": "pos_int",
+            "target_enemy": "str",
+            "source_province": "pos_int",
+            "air_region": "pos_int",
+            "min_air_superiority": "float",
+            "min_transport_planes": "pos_int",
+            "auto_transfer_transport": "bool",
+            "dry_run": "bool",
+        },
+    },
+    "disarm_paradrop_assault": {
+        "required": (),
+        "optional": ("reason",),
+        "aliases": {},
+        "types": {"reason": "str"},
     },
     "air_mission": {
         "required": (),
@@ -1749,6 +1832,13 @@ def _run_inspect_one(g, topic, q, tag):
         if isinstance(para, dict):
             out_arm["paratrooper_count"] = para.get("paratrooper_count", 0)
             out_arm["paratroopers"] = para.get("paratroopers") or []
+        try:
+            import divreserve as _dr_arm
+            ar = _dr_arm.get_army_roles(g, tag=tag)
+            out_arm["army_roles"] = ar.get("roles") or {}
+            out_arm["spearhead_tasks"] = ar.get("spearhead_tasks") or []
+        except Exception:
+            pass
         return out_arm
     if topic == "war_readiness":
         target = q.get("target")
@@ -1815,13 +1905,20 @@ def _run_inspect_one(g, topic, q, tag):
         if isinstance(og, str) and og.strip():
             og = int(og, 16) if og.strip().lower().startswith("0x") else int(og)
         src = q.get("source") if q.get("source") is not None else q.get("source_province")
-        return g.paradrop_targets(
+        res_pt = g.paradrop_targets(
             orders_group=og,
             source_province=None if src is None else int(src),
             limit=int(q.get("limit") or 2000),
             target_tag=(q.get("target") or q.get("enemy_tag") or None),
             tag=tag,
         )
+        if isinstance(res_pt, dict):
+            try:
+                import paradrop_sm as _psm_pt
+                res_pt["paradrop_assault"] = _psm_pt.paradrop_assault_status(g, tag=tag)
+            except Exception:
+                pass
+        return res_pt
     if topic == "garrison":
         # 2026-11-26 新增：只读查询某国师级单位当前所在省（伞降前探城防必需）。
         # q.target = 国家 tag（默认玩家本国）；q.filter = 逗号分隔的省 id 白名单（可选）。
@@ -2088,10 +2185,15 @@ def _dispatch_action(g, op, args, tag):
                 pass
         return g.set_production_amount(int(_line_arg), _amt, t)
     if op == "upgrade_production":
-        return g.set_production_line_equipment(
+        import macros as _mc
+        return _mc.upgrade_production_line(
+            g,
             int(args["line"]),
             str(args["equipment"]),
             tag=t,
+            smooth_transition=bool(args.get("smooth_transition", True)),
+            efficiency_threshold=float(args.get("efficiency_threshold", 0.50)),
+            ramp_factories=args.get("ramp_factories"),
             dry_run=bool(args.get("dry_run", False)),
         )
     if op == "rebalance_production":
@@ -2101,6 +2203,7 @@ def _dispatch_action(g, op, args, tag):
             tag=t,
             dry_run=bool(args.get("dry_run", False)),
             min_factories_per_line=int(args.get("min_factories_per_line", 1)),
+            smooth_transition=bool(args.get("smooth_transition", True)),
         )
     if op == "create_production_line":
         kw_cpl = {}
@@ -2326,6 +2429,28 @@ def _dispatch_action(g, op, args, tag):
             depth=int(args.get("depth", 1)),
             enabled=args.get("enabled"),
         )
+    if op == "set_army_role":
+        import divreserve as _dr
+        return _dr.set_army_role(g, args["orders_group"], str(args["role"]), tag=t)
+    if op == "set_spearhead_task":
+        import divreserve as _dr
+        return _dr.set_spearhead_task(
+            g,
+            args["orders_group"],
+            str(args["target_enemy"]).upper(),
+            target_provinces=args.get("target_provinces"),
+            mode=str(args.get("mode", "encircle")),
+            max_tiles=int(args.get("max_tiles") or 3),
+            tag=t,
+        )
+    if op == "clear_spearhead_task":
+        import divreserve as _dr
+        return _dr.clear_spearhead_task(
+            g,
+            orders_group=args.get("orders_group"),
+            reset_role=bool(args.get("reset_role", False)),
+            tag=t,
+        )
     if op == "paradrop":
         og_raw = args["orders_group"]
         if hasattr(g, "_resolve_orders_group"):
@@ -2352,6 +2477,28 @@ def _dispatch_action(g, op, args, tag):
             dry_run=bool(args.get("dry_run", False)),
             replace_existing=bool(args.get("replace_existing", False)),
             allow_duplicate=bool(args.get("allow_duplicate", False)),
+        )
+    if op == "arm_paradrop_assault":
+        import paradrop_sm as _psm
+        return _psm.arm_paradrop_assault(
+            g,
+            args["orders_group"],
+            int(args["target_province"]),
+            str(args["target_enemy"]).upper(),
+            source_province=args.get("source_province"),
+            air_region=args.get("air_region"),
+            min_air_superiority=float(args.get("min_air_superiority", 0.70)),
+            min_transport_planes=int(args.get("min_transport_planes", 50)),
+            auto_transfer_transport=bool(args.get("auto_transfer_transport", False)),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "disarm_paradrop_assault":
+        import paradrop_sm as _psm
+        return _psm.disarm_paradrop_assault(
+            g,
+            tag=t,
+            reason=str(args.get("reason") or "manual_disarm"),
         )
     if op == "air_mission":
         return g.air_mission(

@@ -128,6 +128,227 @@ def _normalize_extra_demand(extra_demand: Optional[Dict[str, float]]) -> Dict[st
 
 
 # ===================================================================== 宏 1：自动产线挪厂配平
+def _classify_equipment_transition(
+    old_eq: Optional[str],
+    new_eq: Optional[str],
+) -> Dict[str, Any]:
+    """区分同底盘/同族小改（原地保效率）与跨底盘换代（建议平滑开新线爬坡）。"""
+    o = str(old_eq or "").strip()
+    n = str(new_eq or "").strip()
+    if not o or not n:
+        return {"kind": "unknown", "same_chassis": False, "same_archetype": False, "year_gap": 0}
+    if o == n:
+        return {"kind": "same_chassis_variant", "same_chassis": True, "same_archetype": True, "year_gap": 0}
+
+    o_arch = n_arch = None
+    o_year = n_year = None
+    try:
+        import equipmeta as _em
+        db = _em.load_equipment_db() or {}
+        oi = db.get(o) or {}
+        ni = db.get(n) or {}
+        o_arch = oi.get("archetype")
+        n_arch = ni.get("archetype")
+        o_year = oi.get("year")
+        n_year = ni.get("year")
+    except Exception:
+        pass
+
+    # 兜底按前缀识别（兼容离线 mock 无 equipmeta 条目的自定义装备名）
+    def _strip_tier(key: str) -> str:
+        parts = key.rsplit("_", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            return parts[0]
+        return key
+
+    same_arch = bool(o_arch and n_arch and o_arch == n_arch)
+    if not o_arch and not n_arch:
+        same_arch = (_strip_tier(o) == _strip_tier(n))
+
+    year_gap = abs(int(n_year) - int(o_year)) if (o_year is not None and n_year is not None) else 0
+    # 明确跨底盘/跨装备大类（如 light_tank -> medium_tank、artillery -> rocket_artillery、small_plane -> medium_plane）
+    if not same_arch:
+        return {
+            "kind": "cross_chassis",
+            "same_chassis": False,
+            "same_archetype": False,
+            "year_gap": year_gap,
+            "old_archetype": o_arch or _strip_tier(o),
+            "new_archetype": n_arch or _strip_tier(n),
+        }
+    if year_gap >= 4:
+        return {
+            "kind": "cross_generation",
+            "same_chassis": False,
+            "same_archetype": True,
+            "year_gap": year_gap,
+            "old_archetype": o_arch,
+            "new_archetype": n_arch,
+        }
+    return {
+        "kind": "same_archetype_minor",
+        "same_chassis": False,
+        "same_archetype": True,
+        "year_gap": year_gap,
+        "old_archetype": o_arch or _strip_tier(o),
+        "new_archetype": n_arch or _strip_tier(n),
+    }
+
+
+def upgrade_production_line(
+    g,
+    line_index: int,
+    equipment: str,
+    *,
+    tag=None,
+    smooth_transition: bool = True,
+    efficiency_threshold: float = 0.50,
+    ramp_factories: Optional[int] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """P2.3 产线效率平滑换线护栏。
+
+    - **同底盘小改 / 同族近代升级** 或 **旧线实时效率 < efficiency_threshold (50%)**：
+      原地调用 `set_production_line_equipment` 换装，最大限度保留产线既有生产效率；
+    - **跨底盘/跨代换型 且 旧线实时效率 >= 50% 且工厂数 >= 3**：
+      - 当 `smooth_transition=True` 时，拒绝原地一刀切清零老产线高效率！改为新开一条目标装备产线
+        (`create_production_line`) 先划拨 `ramp_factories` 厂起步爬坡（优先用空闲厂，不足再从老线平滑抽调），
+        让老产线保持高效率过渡不断供；
+      - 当 `smooth_transition=False` 时，按调用方显式指令原地换装并返回效率折损提醒。
+    """
+    me = _safe_tag(g, tag)
+    target_eq = str(equipment or "").strip()
+    if not target_eq:
+        return {"ok": False, "tag": me, "error": "equipment is required"}
+
+    try:
+        all_lines = g.production_lines(me, include_obsolete=False) or []
+    except TypeError:
+        all_lines = g.production_lines(me) or []
+    except Exception:
+        all_lines = []
+    cur_line = next((l for l in all_lines if int(l.get("index", -1)) == int(line_index)), None)
+    if cur_line is None or (cur_line.get("class") and cur_line.get("class") != "CMilitaryProductionLine"):
+        # 未知产线或船坞/改装产线直接交由底层 set_production_line_equipment 返回精确诊断（含船坞引导）
+        return g.set_production_line_equipment(int(line_index), target_eq, tag=me, dry_run=dry_run)
+
+    old_eq = str(cur_line.get("equipment") or "")
+    old_fac = int(cur_line.get("factories") or 0)
+    eff_val = cur_line.get("efficiency")
+    if eff_val is None and cur_line.get("efficiency_pct") is not None:
+        eff_val = float(cur_line["efficiency_pct"]) / 100.0
+    eff_float = float(eff_val) if isinstance(eff_val, (int, float)) else None
+
+    trans = _classify_equipment_transition(old_eq, target_eq)
+    is_cross = trans["kind"] in ("cross_chassis", "cross_generation")
+    high_eff = (eff_float is not None and eff_float >= float(efficiency_threshold))
+
+    # 情形 A：跨底盘/跨代换型 + 高效率老产线 (>=50%, >=3 厂) + smooth_transition=True -> 新开线平滑爬坡
+    if is_cross and high_eff and old_fac >= 3 and smooth_transition:
+        idle_mil = 0
+        if hasattr(g, "factory_allocation"):
+            try:
+                alloc = g.factory_allocation(me) or {}
+                idle_mil = max(0, int(alloc.get("military_idle") or 0))
+            except Exception:
+                idle_mil = 0
+        want_ramp = int(ramp_factories) if ramp_factories is not None else max(1, min(5, old_fac // 3))
+        want_ramp = max(1, min(want_ramp, old_fac + idle_mil))
+        from_idle = min(idle_mil, want_ramp)
+        from_old = max(0, want_ramp - from_idle)
+        # 保证高效率老产线至少留 2 厂继续输出防前线断供
+        if old_fac - from_old < 2:
+            from_old = max(0, old_fac - 2)
+            want_ramp = max(1, from_idle + from_old)
+        new_old_fac = old_fac - from_old
+
+        plan_info = {
+            "ok": True,
+            "tag": me,
+            "line": int(line_index),
+            "before": old_eq,
+            "requested": target_eq,
+            "strategy": "smooth_new_line_ramp",
+            "transition": trans,
+            "old_line_efficiency": round(eff_float, 4),
+            "old_line_efficiency_pct": round(eff_float * 100.0, 2),
+            "old_line_factories_before": old_fac,
+            "old_line_factories_after": new_old_fac,
+            "new_line_ramp_factories": want_ramp,
+            "from_idle_factories": from_idle,
+            "from_old_line_factories": from_old,
+            "smooth_transition": True,
+            "dry_run": bool(dry_run),
+            "note": (
+                "检测到跨底盘/跨代换装(%s -> %s)且原线实时效率高达 %.1f%%，"
+                "已启用平滑爬坡护栏：保留原线 %d 厂维持供给，新开产线先拨 %d 厂爬坡"
+                % (old_eq, target_eq, eff_float * 100.0, new_old_fac, want_ramp)
+            ),
+        }
+        if dry_run:
+            return plan_info
+
+        # 实机执行：先从老线释放（如需），再开新线并分配初始爬坡厂
+        shrink_res = None
+        if from_old > 0 and hasattr(g, "set_production_amount"):
+            try:
+                shrink_res = g.set_production_amount(int(line_index), new_old_fac, tag=me, auto_reclaim=False)
+            except TypeError:
+                shrink_res = g.set_production_amount(int(line_index), new_old_fac, tag=me)
+            plan_info["shrink_old_line"] = shrink_res
+            if isinstance(shrink_res, dict) and not shrink_res.get("ok"):
+                plan_info["ok"] = False
+                plan_info["error"] = shrink_res.get("error") or "failed to release factories from old line"
+                return plan_info
+
+        create_res = g.create_production_line(target_eq, tag=me, dry_run=False)
+        plan_info["create_new_line"] = create_res
+        if not (isinstance(create_res, dict) and create_res.get("ok")):
+            plan_info["ok"] = False
+            plan_info["error"] = (create_res or {}).get("error") if isinstance(create_res, dict) else str(create_res)
+            return plan_info
+
+        # 若新开产线需要 >1 厂，再将其调到 want_ramp
+        new_idx = create_res.get("line_index")
+        if new_idx is None:
+            new_idx = create_res.get("line")
+        if new_idx is None:
+            try:
+                after_lines = g.production_lines(me, include_obsolete=False) or []
+                for ln_a in reversed(after_lines):
+                    if ln_a.get("equipment") == target_eq and int(ln_a.get("index", -1)) != int(line_index):
+                        new_idx = int(ln_a["index"])
+                        break
+            except Exception:
+                new_idx = None
+        plan_info["new_line_index"] = new_idx
+        if new_idx is not None and want_ramp > 1 and hasattr(g, "set_production_amount"):
+            try:
+                grow_res = g.set_production_amount(int(new_idx), want_ramp, tag=me, auto_reclaim=False)
+            except TypeError:
+                grow_res = g.set_production_amount(int(new_idx), want_ramp, tag=me)
+            plan_info["ramp_new_line"] = grow_res
+        return plan_info
+
+    # 情形 B：同底盘小改 / 低效率老线 / 显式关闭 smooth_transition -> 原地换装保效率
+    res = g.set_production_line_equipment(int(line_index), target_eq, tag=me, dry_run=dry_run)
+    if not isinstance(res, dict):
+        res = {"ok": bool(res)}
+    res = dict(res)
+    res["strategy"] = "in_place_upgrade"
+    res["transition"] = trans
+    res["smooth_transition"] = bool(smooth_transition)
+    if eff_float is not None:
+        res["old_line_efficiency"] = round(eff_float, 4)
+        res["old_line_efficiency_pct"] = round(eff_float * 100.0, 2)
+    if is_cross and high_eff and not smooth_transition:
+        res["efficiency_loss_warning"] = (
+            "已强制原地跨底盘换装高效率老线(%.1f%%)，生产效率将大幅回落；"
+            "若需保产能请使用 smooth_transition=True" % (eff_float * 100.0)
+        )
+    return res
+
+
 def rebalance_production(
     g,
     tag=None,
@@ -135,6 +356,7 @@ def rebalance_production(
     target_ratios: Optional[Dict[str, float]] = None,
     extra_demand: Optional[Dict[str, float]] = None,
     min_factories_per_line: int = 1,
+    smooth_transition: bool = True,
 ) -> Dict[str, Any]:
     """按库存缺口 + 编制需求 + 老手目标比例自动重平衡全部军工产线。
 
@@ -271,11 +493,15 @@ def rebalance_production(
         fam = _prod_family(eq)
         cur_f = int(l.get("factories") or 0)
         is_depr = any(w in eq.lower() for w in deprioritize)
+        _eff = l.get("efficiency")
+        if _eff is None and l.get("efficiency_pct") is not None:
+            _eff = float(l["efficiency_pct"]) / 100.0
         line_meta.append({
             "line": idx,
             "equipment": eq,
             "family": fam,
             "before": cur_f,
+            "efficiency": float(_eff) if isinstance(_eff, (int, float)) else None,
             "deprioritized": is_depr,
             "surplus_info": surplus_by_line.get(idx),
         })
@@ -360,6 +586,62 @@ def rebalance_production(
     for idx, add_n in floored.items():
         target_map[idx] += add_n
 
+    # P2.3 平滑效率护栏：smooth_transition=True 时，保护非超储且实时效率 >= 65% 的高效率产线，
+    # 避免单次配平把老牌高效率线腰斩超过 40%，并将被保护的工厂从其他非紧缺增长线中平衡扣回以保持总厂数守恒。
+    efficiency_guards: List[Dict[str, Any]] = []
+    if smooth_transition:
+        protected_delta = 0
+        protected_lines = set()
+        for m in active_lines:
+            idx = m["line"]
+            bf = m["before"]
+            af = int(target_map[idx])
+            eff_m = m.get("efficiency")
+            if (
+                bf >= 5
+                and af < bf
+                and eff_m is not None
+                and eff_m >= 0.65
+                and not m["surplus_info"]
+                and not (m["family"] == "inf" and rifle_surplus)
+            ):
+                floor_keep = int(math.ceil(bf * 0.60))
+                if af < floor_keep:
+                    saved = floor_keep - af
+                    target_map[idx] = floor_keep
+                    protected_delta += saved
+                    protected_lines.add(idx)
+                    efficiency_guards.append({
+                        "line": idx,
+                        "equipment": m["equipment"],
+                        "efficiency_pct": round(eff_m * 100.0, 2),
+                        "raw_target": af,
+                        "guarded_target": floor_keep,
+                        "saved_factories": saved,
+                    })
+        # 从增长最多的非保护线回扣 protected_delta，保证总厂数 100% 守恒 <= pool
+        if protected_delta > 0:
+            grow_cands = sorted(
+                [
+                    m for m in active_lines
+                    if m["line"] not in protected_lines and target_map[m["line"]] > max(eff_min, m["before"])
+                ],
+                key=lambda x: -(target_map[x["line"]] - x["before"]),
+            )
+            rem_d = protected_delta
+            while rem_d > 0 and grow_cands:
+                progressed = False
+                for gc in grow_cands:
+                    if rem_d <= 0:
+                        break
+                    li = gc["line"]
+                    if target_map[li] > max(eff_min, gc["before"]):
+                        target_map[li] -= 1
+                        rem_d -= 1
+                        progressed = True
+                if not progressed:
+                    break
+
     # 若单个步兵超储线计算后仍高于 suggested_factories 且有其它急缺线，给急缺线再挪一档
     # 生成变更列表：先缩后扩
     changes = []
@@ -391,6 +673,7 @@ def rebalance_production(
             "before": bf,
             "target": af,
             "delta": af - bf,
+            "efficiency_pct": round(m["efficiency"] * 100.0, 2) if m.get("efficiency") is not None else None,
             "reason": "; ".join(reason_parts),
         })
 
@@ -428,6 +711,8 @@ def rebalance_production(
         "extra_demand_by_family": {k: round(v, 1) for k, v in sorted(ext_dem.items())},
         "reclaimed_factories": reclaimed_planned,
         "allocated_factories": allocated_planned,
+        "smooth_transition": bool(smooth_transition),
+        "efficiency_guards": efficiency_guards,
         "plan": ordered_plan,
         "applied": applied,
         "warnings": missing_line_warnings,
@@ -943,6 +1228,146 @@ def plan_front_allocation(
     return out
 
 
+# ===================================================================== P2.4 敌方静态装甲估算
+_BATTALION_ARMOR_BASE = {
+    "modern_armor": 70.0,
+    "super_heavy_armor": 95.0,
+    "heavy_armor": 55.0,
+    "heavy_sp_artillery_brigade": 48.0,
+    "heavy_tank_destroyer_brigade": 52.0,
+    "heavy_sp_anti_air_brigade": 45.0,
+    "medium_armor": 38.0,
+    "medium_sp_artillery_brigade": 32.0,
+    "medium_tank_destroyer_brigade": 36.0,
+    "medium_sp_anti_air_brigade": 30.0,
+    "light_armor": 15.0,
+    "light_sp_artillery_brigade": 12.0,
+    "light_tank_destroyer_brigade": 14.0,
+    "amphibious_armor": 25.0,
+    "mechanized": 10.0,
+    "armored_car": 6.0,
+}
+
+
+def _estimate_template_armor(comp: Dict[str, Any]) -> Tuple[float, int]:
+    """按 HOI4 1.11+ 师级装甲公式 `0.4*max + 0.6*avg` 估算模板静态装甲值与装甲营数。"""
+    line = (comp or {}).get("line") or {}
+    supp = (comp or {}).get("support") or {}
+    bn_armors: List[float] = []
+    armor_bns = 0
+    for k, cnt in line.items():
+        n = int(cnt or 0)
+        if n <= 0:
+            continue
+        kl = str(k).lower()
+        val = float(_BATTALION_ARMOR_BASE.get(kl, 0.0))
+        if val == 0.0 and ("armor" in kl or "tank" in kl):
+            val = 30.0
+        if val > 0.0:
+            armor_bns += n
+        bn_armors.extend([val] * n)
+    for k, cnt in supp.items():
+        n = int(cnt or 0)
+        if n <= 0:
+            continue
+        kl = str(k).lower()
+        val = 12.0 if "light_tank_recon" in kl else (25.0 if "medium_flame_tank" in kl else 0.0)
+        bn_armors.extend([val] * n)
+    if not bn_armors or armor_bns <= 0:
+        return 0.0, 0
+    est = 0.4 * max(bn_armors) + 0.6 * (sum(bn_armors) / float(len(bn_armors)))
+    return round(est, 1), armor_bns
+
+
+def _estimate_infantry_piercing(comp: Dict[str, Any]) -> Tuple[float, bool, bool]:
+    """估算我方主力步兵模板静态穿甲能力，并标注是否已配防空/反坦。"""
+    line = (comp or {}).get("line") or {}
+    supp = (comp or {}).get("support") or {}
+    has_supp_aa = int(supp.get("anti_air") or 0) > 0
+    has_line_aa = int(line.get("anti_air_brigade") or 0) > 0
+    has_supp_at = int(supp.get("anti_tank") or 0) > 0
+    has_line_at = int(line.get("anti_tank_brigade") or 0) > 0
+    piercing = 4.0
+    if has_supp_aa:
+        piercing = max(piercing, 28.0)
+    if has_line_aa:
+        piercing = max(piercing, 36.0)
+    if has_supp_at:
+        piercing = max(piercing, 48.0)
+    if has_line_at:
+        piercing = max(piercing, 65.0)
+    return piercing, bool(has_supp_aa or has_line_aa), bool(has_supp_at or has_line_at)
+
+
+def _scan_enemy_armor_threat(g, me: str, our_inf_comp: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """纯只读扫描当前对手已探明模板中的装甲威胁，对照我方步兵穿甲生成评估。"""
+    enemies: List[str] = []
+    at_war = False
+    try:
+        import combat as _cb
+        enemies = [str(e).upper() for e in (_cb.enemy_tags(g, me) or ()) if e]
+        at_war = bool(enemies)
+    except Exception:
+        enemies = []
+
+    # 和平期若有正在正当化或持有 CB 的对手也一并纳入战前预警
+    if not enemies:
+        try:
+            import diplomacy as _dip
+            wg_rows, wg_ok = _dip.country_wargoals_fast(g, tag=me, valid_only=True)
+            if wg_ok:
+                for r in (wg_rows or ()):
+                    t = str(r.get("target_tag") or "").upper()
+                    if t and t != me and t not in enemies:
+                        enemies.append(t)
+            for r in (_dip.justifying_fast(g, tag=me) or ()):
+                t = str(r.get("target") or "").upper()
+                if t and t != me and t not in enemies:
+                    enemies.append(t)
+        except Exception:
+            pass
+
+    threats: List[Dict[str, Any]] = []
+    for et in enemies[:6]:
+        comps = []
+        try:
+            if hasattr(g, "template_composition"):
+                res = g.template_composition(et)
+                if isinstance(res, list):
+                    comps = res
+                elif isinstance(res, dict):
+                    comps = [res]
+        except Exception:
+            comps = []
+        for comp in comps:
+            if not isinstance(comp, dict):
+                continue
+            est_arm, arm_bns = _estimate_template_armor(comp)
+            if est_arm >= 18.0:
+                threats.append({
+                    "enemy": et,
+                    "template": str(comp.get("name") or "?"),
+                    "est_armor": est_arm,
+                    "armor_battalions": arm_bns,
+                })
+
+    threats.sort(key=lambda x: (-x["est_armor"], -x["armor_battalions"], x["enemy"]))
+    our_piercing, has_aa, has_at = _estimate_infantry_piercing(our_inf_comp or {})
+    top = threats[0] if threats else None
+    need_alert = bool(top is not None and (not has_aa and not has_at or our_piercing < top["est_armor"]))
+    return {
+        "at_war": at_war,
+        "checked_enemies": enemies[:6],
+        "threats": threats[:5],
+        "max_enemy_armor": top["est_armor"] if top else 0.0,
+        "top_threat": top,
+        "our_infantry_piercing_est": our_piercing,
+        "our_has_aa": has_aa,
+        "our_has_at": has_at,
+        "alert": need_alert,
+    }
+
+
 # ===================================================================== 战略体检红字看板
 def strategic_health_board(g, tag=None) -> Dict[str, Any]:
     """纯只读老手战略体检看板（嵌入回合简报顶部与 overview），直接把隐性胜负手标红。"""
@@ -959,11 +1384,9 @@ def strategic_health_board(g, tag=None) -> Dict[str, Any]:
 
     # 1. 师数与年份曲线体检
     divs_n = 0
-    div_rows = []
     try:
-        dres = g.divisions(me, limit=500) or {}
+        dres = g.divisions(me, limit=1) or {}
         divs_n = int(dres.get("count") or 0)
-        div_rows = dres.get("divisions") or []
     except Exception:
         pass
     metrics["divisions"] = divs_n
@@ -1003,9 +1426,11 @@ def strategic_health_board(g, tag=None) -> Dict[str, Any]:
     metrics["army_xp"] = round(army_xp, 1)
 
     main_inf_tpl, _ = _pick_template_for_role(g, me, "infantry")
+    main_inf_comp: Optional[Dict[str, Any]] = None
     if main_inf_tpl:
         try:
             comp = _read_template_comp(g, main_inf_tpl, me)
+            main_inf_comp = comp
             line = comp.get("line") or {}
             supp = comp.get("support") or {}
             inf_n = int(line.get("infantry") or 0)
@@ -1081,6 +1506,41 @@ def strategic_health_board(g, tag=None) -> Dict[str, Any]:
                 "title": "前线断补危机：%d 个师（%d 省）已断补 >=2 天，组织度将暴跌"
                          % (oos_divs, oos_provs),
                 "action": "不要继续往前线塞师！调 hoi4_plan_front_allocation 查看真实补给上限并把多余师撤作后方预备队",
+            })
+    except Exception:
+        pass
+
+    # 5. P2.4 敌方静态装甲威胁体检（识别敌方装甲师威胁且我方主力步兵穿甲不足时预警）
+    try:
+        arm_scan = _scan_enemy_armor_threat(g, me, main_inf_comp)
+        metrics["enemy_armor_threat"] = {
+            "max_enemy_armor": arm_scan["max_enemy_armor"],
+            "our_infantry_piercing_est": arm_scan["our_infantry_piercing_est"],
+            "our_has_aa": arm_scan["our_has_aa"],
+            "our_has_at": arm_scan["our_has_at"],
+            "top_threat": arm_scan["top_threat"],
+        }
+        if arm_scan["alert"] and arm_scan["top_threat"]:
+            top_t = arm_scan["top_threat"]
+            sev = "high" if (arm_scan["at_war"] or top_t["est_armor"] >= 28.0) else "warn"
+            extra_at = "；若敌重坦装甲持续高于42可进一步考虑加挂支援反坦连" if top_t["est_armor"] >= 42.0 else ""
+            alerts.append({
+                "code": "ENEMY_ARMOR_THREAT",
+                "severity": sev,
+                "title": (
+                    "敌方装甲穿甲预警：%s 模板 `%s` 估算装甲 %.1f（%d装甲营），我方主力步兵穿甲估算仅 %.1f"
+                    % (
+                        top_t["enemy"],
+                        top_t["template"],
+                        top_t["est_armor"],
+                        top_t["armor_battalions"],
+                        arm_scan["our_infantry_piercing_est"],
+                    )
+                ),
+                "action": (
+                    "建议优先调 hoi4_upgrade_template_preset(preset='inf_9_3_aa', auto_rebalance=true, dry_run=true) "
+                    "为步兵补防空兼穿甲支援连%s" % extra_at
+                ),
             })
     except Exception:
         pass

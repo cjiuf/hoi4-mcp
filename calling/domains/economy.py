@@ -154,22 +154,62 @@ class EconomyMixin:
         for i, l in enumerate(_arr(p, ps, PS_LINES)):
             v = p.u64(l + ML_VARIANT)
             eid = p.i32(v + EV_TYPE_ID) if v else None
+            # P2 收口：透出自定义变体名（ML_VARIANT + VARIANT_NAME）与句柄，避免同底盘多变体盲视
+            vname = None
+            vhandle = None
+            if v:
+                try:
+                    raw_vn = item_name(p, v + O.VARIANT_NAME)
+                    if raw_vn:
+                        vname = raw_vn
+                except Exception:
+                    vname = None
+                try:
+                    vh = self.handle_of(v)
+                    if isinstance(vh, dict) and vh.get("type"):
+                        vhandle = [int(vh["type"]), int(vh["id"])]
+                except Exception:
+                    vhandle = None
             cost = p.i64(l + ML_UNIT_COST) / O.FIXED
             icpd = p.i64(l + ML_OUTPUT) / O.FIXED
             _cls = _vt_names.get(p.u64(l))
             if _cls is None:
                 _cls = self.oi.class_of(l)
+            _fac = p.i32(l + ML_FACTORIES)
             _max_eff = p.i32(l + ML_MAX_EFFICIENCY)
+            # P2.3 实证：CMilitaryProductionLine + 0xC0 为 CPdxArray<CFixedPoint15>（各工厂槽位实时效率）
+            _eff_ratio = None
+            _eff_pct = None
+            if _cls == "CMilitaryProductionLine":
+                try:
+                    arr_d = int(p.u64(l + O.ML_EFFICIENCY_ARR))
+                    arr_sz = int(p.i32(l + O.ML_EFFICIENCY_ARR + 0x0C))
+                    if 0x10000 < arr_d < 0x7F0000000000 and 0 < arr_sz <= 256:
+                        n_read = min(arr_sz, max(_fac, 1))
+                        raw_e = p.read(arr_d, n_read * 8)
+                        if len(raw_e) == n_read * 8:
+                            vals_e = struct.unpack("<%dq" % n_read, raw_e)
+                            active_e = vals_e[:_fac] if _fac > 0 else vals_e[:1]
+                            avg_q15 = sum(active_e) / float(len(active_e))
+                            pct_val = avg_q15 / float(O.ML_EFFICIENCY_Q15_SCALE)
+                            if 0.0 <= pct_val <= 300.0:
+                                _eff_pct = round(pct_val, 2)
+                                _eff_ratio = round(pct_val / 100.0, 4)
+                except Exception:
+                    _eff_ratio = None
+                    _eff_pct = None
             _row = {
                 "index": i,
                 "equipment": self._eq_by_id.get(eid),
-                "factories": p.i32(l + ML_FACTORIES),
+                "variant_name": vname,
+                "variant_handle": vhandle,
+                "factories": _fac,
                 # 2026-11-21 (续测 P2-8): three lines sit permanently at 0 factories
                 # (18/19/20 in a 1936 GER save) and therefore read
                 # output_per_day 0.0.  They are real, empty line objects the player
                 # left behind -- not a reader bug -- so flag them instead of letting
                 # a caller mistake them for dead/stuck production.
-                "idle": p.i32(l + ML_FACTORIES) == 0,
+                "idle": _fac == 0,
                 "unit_cost": round(cost, 3),
                 # +0x38 is NOT a cost.  It is the IC already invested in the unit
                 # currently on the line: every observed value is < unit_cost and
@@ -183,6 +223,8 @@ class EconomyMixin:
                 # industrial_capacity_dockyard_factor is exactly +0.174.
                 "output_per_day": round(icpd, 3),
                 "output_units_per_day": (round(icpd / cost, 4) if cost > 0 else None),
+                "efficiency": _eff_ratio,
+                "efficiency_pct": _eff_pct,
                 "max_efficiency": _max_eff,
                 "priority": p.i32(l + ML_PRIORITY),
                 "class": _cls,
@@ -892,6 +934,22 @@ class EconomyMixin:
                 out["error"] = "CSetProductionLineCommand posted but line variant remained %s" % after_name
             return out
         raise NotImplementedError("set_production_line_equipment requires Windows PE 1.19.5.0")
+
+    def upgrade_production_line(self, line_index: int, equipment: str, tag=None,
+                                smooth_transition: bool = True, efficiency_threshold: float = 0.50,
+                                ramp_factories=None, dry_run: bool = False):
+        """P2.3 带实时效率护栏的智能换线（同底盘原地升级保效率；跨底盘高效率老线新开线平滑爬坡）。"""
+        import macros as _mac
+        return _mac.upgrade_production_line(
+            self,
+            line_index,
+            equipment,
+            tag=tag,
+            smooth_transition=smooth_transition,
+            efficiency_threshold=efficiency_threshold,
+            ramp_factories=ramp_factories,
+            dry_run=dry_run,
+        )
 
     def create_production_line(self, equipment: str, tag=None, dry_run=False,
                                move_to_front: bool = False,

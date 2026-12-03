@@ -641,6 +641,141 @@ class TestP0FrontTopologyAndMilestones(unittest.TestCase):
             max_theatres=3,
         )
 
+    def test_17_maritime_war_capital_homeland_anchors_major_ports_and_air(self):
+        # 场景：GER 首都位于欧洲省 1（本土 1-2，2 为沿海港口）；另有一处远离本土的海外殖民地省 90
+        # 敌国：ENG(Major) 港口省 10 (距本土 200km, Lv5)、INS(Minor) 港口省 91 (距殖民地 50km, 距本土 10000km, Lv6)
+        ctrl = {1: "GER", 2: "GER", 90: "GER", 10: "ENG", 11: "ENG", 91: "INS"}
+        adj = {
+            1: {2}, 2: {1, 50}, 50: {2, 10}, 10: {50, 11}, 11: {10},
+            90: {51}, 51: {90, 91}, 91: {51},
+        }
+        ptype = {1: "land", 2: "land", 90: "land", 10: "land", 11: "land", 91: "land", 50: "sea", 51: "sea"}
+        st2p = {64: [1, 2], 335: [90], 126: [10, 11], 672: [91]}
+        static_ports = {
+            2: {"province": 2, "state_id": 64, "naval_base": 5},
+            10: {"province": 10, "state_id": 126, "naval_base": 5},
+            91: {"province": 91, "state_id": 672, "naval_base": 6},
+        }
+        cents = {
+            "width": 5632,
+            "centroids": {
+                1: [100.0, 500.0], 2: [110.0, 500.0],
+                10: [130.0, 500.0], 11: [135.0, 500.0],
+                90: [2500.0, 1200.0], 91: [2505.0, 1200.0],
+            },
+        }
+        fake_g = SimpleNamespace(_c=lambda tag=None: SimpleNamespace(capital_state=64))
+        anchors = FT._capital_homeland_anchors(fake_g, "GER", ctrl, adj, ptype, st2p, static_ports=static_ports)
+        self.assertEqual(anchors, {2})
+
+        ports = FT.find_undefended_ports(
+            ["ENG", "INS"],
+            ctrl,
+            {},
+            anchors,
+            major_enemies={"ENG"},
+            static_ports=static_ports,
+            centroids=cents,
+            limit=3,
+        )
+        self.assertGreaterEqual(len(ports), 2)
+        self.assertEqual(ports[0]["enemy"], "ENG")
+        self.assertTrue(ports[0]["is_major"])
+        self.assertEqual(ports[0]["province"], 10)
+
+        regions_data = {
+            "prov_to_region": {1: 7, 2: 6, 10: 1, 11: 1, 90: 158, 91: 158},
+            "regions": {
+                1: {"name": "Southern England", "is_naval": False},
+                6: {"name": "North-West Germany", "is_naval": False},
+                7: {"name": "Western Germany", "is_naval": False},
+                158: {"name": "Sunda Islands", "is_naval": False},
+            },
+        }
+        airbases = [
+            {"state_id": 64, "state_name": "North Coast", "province": 2, "level": 5, "capacity": 1000, "current_planes": 200},
+            {"state_id": 335, "state_name": "Java", "province": 90, "level": 5, "capacity": 1000, "current_planes": 0},
+        ]
+        wings = [
+            {"type": "fighter", "planes": 100, "mission": 0, "air_base_state": 50, "air_base_province": 1, "target_region": None},
+        ]
+        air_sum = FT.summarize_air_theatres(
+            None,
+            "GER",
+            [],
+            regions_data=regions_data,
+            airbases=airbases,
+            wings=wings,
+            ctrl_map=ctrl,
+            enemies=["ENG", "INS"],
+            major_enemies={"ENG"},
+            homeland_anchors=anchors,
+            centroids=cents,
+        )
+        fr_ids = [r["region_id"] for r in air_sum["front_regions"]]
+        self.assertIn(1, fr_ids)
+        self.assertEqual(air_sum["idle_rear_wings"]["suggested_target_state"], 64)
+
+    def test_18_air_summary_uses_target_region_not_base_region(self):
+        theatres = [{
+            "theatre_id": "FRA#1",
+            "_our_front_provs": {100},
+            "_enemy_front_provs": {200},
+        }]
+        regions_data = {
+            "prov_to_region": {100: 19, 200: 19, 300: 7},
+            "regions": {
+                19: {"name": "Northern France", "is_naval": False},
+                7: {"name": "Western Germany", "is_naval": False},
+            },
+        }
+        airbases = [
+            {"state_id": 50, "state_name": "Rhineland", "province": 300, "level": 4, "capacity": 800, "current_planes": 200},
+        ]
+        wings = [
+            {
+                "type": "fighter",
+                "planes": 200,
+                "mission": 1,
+                "air_base_state": 50,
+                "air_base_province": 300,
+                "target_region": 19,
+            },
+        ]
+        air_sum = FT.summarize_air_theatres(
+            None, "GER", theatres, regions_data=regions_data, airbases=airbases, wings=wings
+        )
+        self.assertEqual(len(air_sum["front_regions"]), 1)
+        r19 = air_sum["front_regions"][0]
+        self.assertEqual(r19["region_id"], 19)
+        self.assertEqual(r19["our_fighters"], 200)
+        self.assertEqual(r19["active_wings"], 1)
+        self.assertFalse(r19["no_cover_alert"])
+
+    def test_19_build_theatres_includes_connected_ally_front_and_ignores_distant_ally(self):
+        ctrl = {1: "GER", 2: "SLO", 3: "POL", 90: "ITA", 91: "ENG"}
+        adj = {1: {2}, 2: {1, 3}, 3: {2}, 90: {91}, 91: {90}}
+        ptype = {q: "land" for q in ctrl}
+        p2st = {1: 64, 2: 70, 3: 88, 90: 271, 91: 550}
+        res = FT.build_theatres(
+            "GER",
+            ["POL", "ENG"],
+            ctrl,
+            adj,
+            ptype,
+            p2st,
+            my_divs_by_prov={2: [101, 102]},
+            enemy_divs_by_prov={3: [201], 91: [301]},
+            combats_list=[],
+            snapshot_ring=[],
+            ally_tags={"SLO", "ITA"},
+        )
+        enemies_found = [t["enemy"] for t in res]
+        self.assertEqual(enemies_found, ["POL"])
+        self.assertTrue(res[0]["via_ally"])
+        self.assertEqual(res[0]["via_ally_provinces"], 1)
+        self.assertEqual(res[0]["our_divs"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

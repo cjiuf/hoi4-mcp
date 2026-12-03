@@ -63,6 +63,8 @@ WING_ALLOWED_MISSIONS = _OW.AIR_WING_ALLOWED_MISSIONS
 WING_PLANES = _OW.AIR_WING_PLANES
 WING_MISSION = _OW.AIR_WING_MISSION
 WING_MISSION_ON = _OW.AIR_WING_MISSION_ON
+WING_TARGET_REGION_PTR = _OW.AIR_WING_TARGET_REGION_PTR
+STRAT_REGION_ID = _OW.AIR_STRAT_REGION_ID
 WING_MIN_0x60 = _OW.AIR_WING_MIN_0x60
 WING_CUR_0x64 = _OW.AIR_WING_CUR_0x64
 WING_BUSY_0x79 = _OW.AIR_WING_BUSY_0x79
@@ -97,6 +99,30 @@ def _read_wing_range_km(p, w):
         raw = int(p.i64(w + WING_RANGE))
         if 0 < raw < 10_000_000_000:
             return round(raw / 100000.0, 1)
+    except Exception:
+        pass
+    return None
+
+
+def _read_wing_target_region(p, w):
+    """纯只读获取联队当前指派的目标战略空域 ID（CAirWing+0xC0 -> CStrategicRegion+0x58）。
+
+    若联队正在转场且未指派现役空域，回退读取转场预设空域 CAirWing+0x70。
+    """
+    try:
+        sr_ptr = int(p.u64(w + WING_TARGET_REGION_PTR))
+        if _heap_ptr(sr_ptr):
+            rid = int(p.i32(sr_ptr + STRAT_REGION_ID))
+            if 0 < rid < 10000:
+                return rid
+    except Exception:
+        pass
+    try:
+        tr_h = int(p.u64(w + WING_TRANSFER_TARGET))
+        if tr_h:
+            tr_rid = int(p.i32(w + WING_TRANSFER_REGION))
+            if 0 < tr_rid < 10000:
+                return tr_rid
     except Exception:
         pass
     return None
@@ -148,7 +174,8 @@ def wing_state(g, w):
         out = {"planes": p.u32(w + WING_PLANES),
                "mission": m,
                "mission_name": mission_name(m),
-               "mission_on": p.u32(w + WING_MISSION_ON) != 0}
+               "mission_on": p.u32(w + WING_MISSION_ON) != 0,
+               "target_region": _read_wing_target_region(p, w)}
         rng = _read_wing_range_km(p, w)
         if rng is not None:
             out["range_km"] = rng
@@ -246,7 +273,6 @@ def all_wings(g, refresh=False):
       3. 仅当确实拿到 >= 30 翼才标记本周完成；若仍在加载中扫出不足 30 翼仅做 5s 短防抖，绝不锁死整周！
     """
     import time as _time
-    import cmdwin  # noqa: F401 (kept for symmetry with other _win modules)
     p = g.p
     if refresh:
         g.oi.build(force=True)
@@ -542,6 +568,7 @@ def airbase_wings(g, tag=None):
                     "mission": mission,
                     "mission_name": mission_name(mission),
                     "mission_on": mission_on,
+                    "target_region": _read_wing_target_region(p, w),
                     "range_km": rng,
                     "air_base_state": sid,
                     "air_base_province": main_prov,

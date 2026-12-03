@@ -372,6 +372,111 @@ def compute_progress_7d(ring, enemy_tag, scope_provs):
 
 
 # ------------------------------------------------------------------ 战区切分与兵力归属
+def _read_faction_allies(g, me_tag, enemies=None):
+    """纯只读获取同阵营盟友 tag 集合（不含自己和交战敌国）。"""
+    me_u = str(me_tag or "").upper()
+    en_set = {str(e).upper() for e in (enemies or ()) if e}
+    allies = set()
+    try:
+        fac = g.faction(me_u) if hasattr(g, "faction") else None
+        if isinstance(fac, dict):
+            for t in (fac.get("members") or ()):
+                tu = str(t or "").upper()
+                if tu and tu != me_u and tu not in en_set:
+                    allies.add(tu)
+    except Exception:
+        pass
+    return allies
+
+
+def _read_major_tags(g):
+    """纯只读读取当前全局 Major 国家 tag 集合（CGameState+GS_MAJORS）。"""
+    majors = set()
+    try:
+        p = getattr(g, "p", None)
+        gs = getattr(g, "gamestate", None)
+        if p is not None and gs and hasattr(p, "u64"):
+            import offsets as _O
+            from domains._shared import _arr
+            maj_ptrs = set(_arr(p, gs, _O.GS_MAJORS) or ())
+            if maj_ptrs and hasattr(g, "countries"):
+                for cobj in (g.countries() or ()):
+                    if getattr(cobj, "ptr", None) in maj_ptrs:
+                        t = str(getattr(cobj, "tag", "") or "").upper()
+                        if t:
+                            majors.add(t)
+    except Exception:
+        pass
+    return majors
+
+
+def _capital_homeland_anchors(g, me_tag, ctrl_map, adj, ptype, st2p, static_ports=None):
+    """获取玩家首都所在本土陆地连通域的沿海省锚点集合（纯只读）。
+
+    隔海交战且无陆地前线时，避免用全球海外殖民地（如荷属东印度）充当距离锚点，
+    优先锁定本土海岸港口/临海省。
+    """
+    import doctrine
+
+    me_u = str(me_tag or "").upper()
+    my_land = {q for q, t in (ctrl_map or {}).items() if t == me_u and ptype.get(q) == "land"}
+    if not my_land:
+        return set()
+
+    # 1) 读取玩家首都州，定位首都所在本土连通域
+    cap_sid = None
+    try:
+        c = g._c(me_u) if hasattr(g, "_c") else None
+        p = getattr(g, "p", None)
+        if c is not None and p is not None and hasattr(p, "u64"):
+            import offsets as _O
+            cap_ptr = p.u64(c.ptr + _O.CO_CAPITAL_STATE)
+            if cap_ptr and cap_ptr > 0x10000:
+                cap_sid = int(p.i32(cap_ptr + _O.ST_ID))
+        if cap_sid is None and c is not None:
+            cs = getattr(c, "capital_state", None)
+            if isinstance(cs, int) and cs > 0:
+                cap_sid = cs
+    except Exception:
+        cap_sid = None
+
+    homeland = set()
+    if cap_sid is not None and st2p:
+        seeds = [q for q in (st2p.get(cap_sid) or ()) if q in my_land]
+        if seeds:
+            seen = set(seeds)
+            dq = deque(seeds)
+            while dq:
+                cur = dq.popleft()
+                for nb in adj.get(cur, ()):
+                    if nb in my_land and nb not in seen:
+                        seen.add(nb)
+                        dq.append(nb)
+            homeland = seen
+
+    # 兜底（离线桩未设首都或首都暂失）：取我方最大陆地连通域
+    if not homeland:
+        comps = doctrine.components(my_land, adj)
+        if comps:
+            comps.sort(key=lambda cset: (-len(cset), min(cset)))
+            homeland = set(comps[0])
+        else:
+            homeland = set(my_land)
+
+    # 2) 在本土连通域内优先取沿海省（港口或邻接海域省）
+    ports_map = static_ports if static_ports is not None else load_static_ports()
+    coastal = set()
+    for q in homeland:
+        if q in ports_map:
+            coastal.add(q)
+            continue
+        for nb in adj.get(q, ()):
+            if ptype.get(nb) == "sea":
+                coastal.add(q)
+                break
+    return coastal if coastal else homeland
+
+
 def build_theatres(
     me_tag,
     enemies,
@@ -384,6 +489,7 @@ def build_theatres(
     combats_list,
     snapshot_ring,
     *,
+    ally_tags=None,
     enemy_filter=None,
     max_theatres=6,
 ):
@@ -398,8 +504,31 @@ def build_theatres(
     en_set = {str(t).upper() for t in (enemies or ()) if t}
 
     my_land = {q for q, t in ctrl_map.items() if t == me_u and ptype.get(q) == "land"}
+    ally_set = {
+        str(t).upper()
+        for t in (ally_tags or ())
+        if t and str(t).upper() != me_u and str(t).upper() not in en_set
+    }
+    ally_land = {q for q, t in ctrl_map.items() if t in ally_set and ptype.get(q) == "land"}
+    friendly_land = my_land | ally_land
 
-    # 1) 为每个交战敌国切分与我方有陆地接触的连通域
+    # 计算与我方直控领土陆地连通的盟友省（例如德国-斯洛伐克借道前线），排除跨洲无关盟友战线
+    connected_friendly = set(my_land)
+    if ally_land and my_land:
+        dq_cf = deque(sorted(my_land))
+        while dq_cf:
+            cur = dq_cf.popleft()
+            for nb in adj.get(cur, ()):
+                if nb in ally_land and nb not in connected_friendly:
+                    connected_friendly.add(nb)
+                    dq_cf.append(nb)
+    my_div_provs = {
+        pid
+        for pid, dv in (my_divs_by_prov or {}).items()
+        if (len(dv) if isinstance(dv, (list, tuple, set)) else int(dv or 0)) > 0
+    }
+
+    # 1) 为每个交战敌国切分与我方（或可借道同阵营盟友）有陆地接触的连通域
     raw_theatres = []
     for e in en_list:
         e_land = {q for q, t in ctrl_map.items() if t == e and ptype.get(q) == "land"}
@@ -412,13 +541,38 @@ def build_theatres(
         for comp in comps:
             enemy_front = set()
             our_front = set()
+            direct_front = set()
+            ally_front = set()
             for q in comp:
                 for n in adj.get(q, ()):
-                    if n in my_land:
+                    if n in friendly_land:
                         enemy_front.add(q)
                         our_front.add(n)
+                        if n in my_land:
+                            direct_front.add(n)
+                        else:
+                            ally_front.add(n)
             if not our_front:
                 continue
+            # 纯盟友借道前线：要求与我方领土陆地连通，或我方在前沿 2 跳内有远征师，避免远洋盟友战线污染
+            if not direct_front:
+                linked = bool(ally_front & connected_friendly)
+                if not linked and my_div_provs:
+                    seen_2 = set(ally_front)
+                    dq_2 = deque((p0, 0) for p0 in ally_front)
+                    while dq_2:
+                        p0, d0 = dq_2.popleft()
+                        if p0 in my_div_provs:
+                            linked = True
+                            break
+                        if d0 >= 2:
+                            continue
+                        for nb in adj.get(p0, ()):
+                            if nb in friendly_land and nb not in seen_2:
+                                seen_2.add(nb)
+                                dq_2.append((nb, d0 + 1))
+                if not linked:
+                    continue
             comp_idx += 1
             raw_theatres.append({
                 "theatre_id": "%s#%d" % (e, comp_idx),
@@ -426,17 +580,19 @@ def build_theatres(
                 "enemy_comp": comp,
                 "enemy_front": enemy_front,
                 "our_front": our_front,
+                "direct_front": direct_front,
+                "ally_front": ally_front,
             })
 
     if not raw_theatres:
         return []
 
-    # 2) 我方师战区归属：多源 BFS（在 my_land 内最多 2 跳），每个我方师唯一归属到最近战区
+    # 2) 我方师战区归属：多源 BFS（在 friendly_land 内最多 2 跳），每个我方师唯一归属到最近战区
     # 若某前沿省同时邻接多个敌国战区，按该省直接接触敌省数最多者优先，确保零重复计数
     prov_owner_tid = {}
     prov_dist = {}
     # 预先按 (前沿省数, theatre_id) 稳定排序，先处理直接前沿（距离 0）
-    for pid in my_land:
+    for pid in friendly_land:
         touching = []
         for rt in raw_theatres:
             if pid in rt["our_front"]:
@@ -447,7 +603,7 @@ def build_theatres(
             prov_owner_tid[pid] = touching[0][2]
             prov_dist[pid] = 0
 
-    # 距离 1..2 跳我方纵深省归属到最近的前沿战区
+    # 距离 1..2 跳友方纵深省归属到最近的前沿战区
     q_bfs = deque(sorted(prov_owner_tid.keys()))
     while q_bfs:
         cur = q_bfs.popleft()
@@ -456,7 +612,7 @@ def build_theatres(
             continue
         tid = prov_owner_tid[cur]
         for nb in adj.get(cur, ()):
-            if nb not in my_land:
+            if nb not in friendly_land:
                 continue
             if nb not in prov_dist:
                 prov_dist[nb] = d_cur + 1
@@ -554,11 +710,15 @@ def build_theatres(
         else:
             ratio = None if our_n == 0 else float(our_n)
 
+        ally_front = rt.get("ally_front") or set()
+        direct_front = rt.get("direct_front") or set()
         out.append({
             "theatre_id": tid,
             "enemy": e,
             "region_hint": region_hint,
             "front_provinces": len(our_front),
+            "via_ally": bool(ally_front and not direct_front),
+            "via_ally_provinces": len(ally_front),
             "our_divs": our_n,
             "our_front_divs": our_divs_front[tid],
             "enemy_divs_visible": enemy_vis,
@@ -856,8 +1016,20 @@ def summarize_air_theatres(
     airbases=None,
     wings=None,
     p2st=None,
+    ctrl_map=None,
+    enemies=None,
+    major_enemies=None,
+    homeland_anchors=None,
+    centroids=None,
 ):
-    """汇总各活跃战区对应战略空域的掩护/机场容量与后方闲置联队。"""
+    """汇总各活跃战区对应战略空域的掩护/机场容量与后方闲置联队。
+
+    P2 升级：
+    1. 联队归属优先读取其任务目标空域 `target_region`（CAirWing+0xC0 -> CStrategicRegion+0x58），
+       仅未指派空域时才回落驻地机场所在空域，消除跨空域起飞误报 `no_cover_alert`；
+    2. 隔海交战无陆地前线时，基于本土海岸锚点向近海主要敌国空域（≤1200km）及活跃海空战区生成
+       `front_regions`，并推荐近海本土空闲容量最大的可转场前线机场州。
+    """
     sr = regions_data if regions_data is not None else load_strategic_regions()
     prov_to_reg = sr.get("prov_to_region") or {}
     reg_meta = sr.get("regions") or {}
@@ -893,6 +1065,84 @@ def summarize_air_theatres(
                     reg_cnt[rid] += 1
         for rid, _ in reg_cnt.most_common(2):
             active_region_theatres.setdefault(rid, set()).add(th["theatre_id"])
+
+    # 2b) 隔海交战模式（无陆地接壤前线，但存在交战敌国）：基于近海主要敌国空域 + 我方已投入作战的海空域
+    maritime_mode = False
+    maritime_target_provs = []
+    en_set = {str(e).upper() for e in (enemies or ()) if e}
+    maj_set = {str(e).upper() for e in (major_enemies or ()) if e}
+    if not active_region_theatres and en_set:
+        maritime_mode = True
+        focus_enemies = (en_set & maj_set) or en_set
+        try:
+            import mapdata
+            cd = centroids if centroids is not None else mapdata.province_centroids()
+            cents = (cd or {}).get("centroids") or {}
+        except Exception:
+            cd = None
+            cents = {}
+
+        # 采样本土海岸锚点用于近海测距
+        sample_anchors = []
+        if homeland_anchors and cents:
+            axy = []
+            for q in homeland_anchors:
+                xy = cents.get(q) or cents.get(str(q))
+                if xy:
+                    axy.append((int(q), float(xy[0])))
+            if axy:
+                axy.sort(key=lambda it: it[1])
+                step = max(1, len(axy) // 12)
+                sample_anchors = [q for q, _ in axy[::step]]
+
+        reg_scores = {}  # rid -> [is_major_hit, prov_hits, min_dist_km, enemy_tag]
+        if ctrl_map and sample_anchors and cd is not None:
+            import mapdata
+            for q, owner in ctrl_map.items():
+                if owner not in focus_enemies:
+                    continue
+                rid = prov_to_reg.get(q)
+                if rid is None:
+                    continue
+                rm = reg_meta.get(rid) or {}
+                if rm.get("is_naval"):
+                    continue
+                dists = [
+                    mapdata.province_distance_km(sp, q, centroids_data=cd)
+                    for sp in sample_anchors
+                ]
+                dists = [d for d in dists if d is not None]
+                if not dists:
+                    continue
+                md = min(dists)
+                if md <= 1200.0:
+                    maritime_target_provs.append(int(q))
+                    rec = reg_scores.get(rid)
+                    is_m = 1 if owner in maj_set else 0
+                    if rec is None:
+                        reg_scores[rid] = [is_m, 1, md, owner]
+                    else:
+                        rec[0] = max(rec[0], is_m)
+                        rec[1] += 1
+                        if md < rec[2]:
+                            rec[2] = md
+                            rec[3] = owner
+
+        ranked_m = sorted(
+            reg_scores.items(),
+            key=lambda kv: (-kv[1][0], kv[1][2] > 700.0, -kv[1][1], kv[1][2], kv[0]),
+        )
+        for rid, info in ranked_m[:2]:
+            active_region_theatres.setdefault(rid, set()).add("MARITIME:%s" % info[3])
+
+        # 同步纳入我方当前正执行作战任务（非空闲）的目标空域（如英吉利海峡/比荷卢防空）
+        for w in (wings or ()):
+            if int(w.get("mission") or 0) == 0 or int(w.get("planes") or 0) <= 0:
+                continue
+            trid = w.get("target_region")
+            if isinstance(trid, int) and trid > 0 and trid in reg_meta and trid not in active_region_theatres:
+                if len(active_region_theatres) < 4:
+                    active_region_theatres.setdefault(trid, set()).add("MARITIME:ACTIVE")
 
     # 3) 将己方机场映射到战略空域
     ab_by_state = {}
@@ -946,7 +1196,7 @@ def summarize_air_theatres(
             rs["airbase_states"].append(sid)
             front_airbases.append((max(0, cap - cur_p), cap, sid, ab.get("state_name") or _state_name(sid)))
 
-    # 联队归属（活跃空域 vs 后方闲置）
+    # 联队归属（优先任务目标空域 target_region，未指派空域才回落驻地机场空域）
     idle_rear_by_state = {}
     idle_rear_wings_count = 0
     idle_rear_planes = 0
@@ -959,12 +1209,14 @@ def summarize_air_theatres(
         mission = int(w.get("mission") or 0)
         sid = w.get("air_base_state")
         prov = w.get("air_base_province")
-        rid = prov_to_reg.get(int(prov)) if prov is not None else None
-        if rid is None and sid is not None:
-            rid = ab_region.get(int(sid))
+        base_rid = prov_to_reg.get(int(prov)) if prov is not None else None
+        if base_rid is None and sid is not None:
+            base_rid = ab_region.get(int(sid))
+        target_rid = w.get("target_region")
+        eff_rid = int(target_rid) if isinstance(target_rid, int) and target_rid > 0 else base_rid
 
-        if rid in region_stats:
-            rs = region_stats[rid]
+        if eff_rid in region_stats:
+            rs = region_stats[eff_rid]
             rs["total_wings"] += 1
             if mission != 0:
                 rs["active_wings"] += 1
@@ -1010,8 +1262,45 @@ def summarize_air_theatres(
             "no_cover_alert": no_cover,
         })
 
-    # 推荐空余容量最多的前线机场州，直接供 air_transfer 使用
+    # 推荐空余容量最多的前线机场州，直接供 air_transfer 使用；
+    # 隔海交战且活跃空域（如南英格兰/海峡）内无己方机场时，从我方近海前沿机场选距目标最近且有余量者
     front_airbases.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    if not front_airbases and maritime_mode and ab_by_state:
+        cand_coastal_ab = []
+        ref_provs = maritime_target_provs[:12]
+        try:
+            import mapdata
+            cd_m = centroids if centroids is not None else mapdata.province_centroids()
+        except Exception:
+            cd_m = None
+        for sid, ab in ab_by_state.items():
+            cap = int(ab.get("capacity") or (int(ab.get("level") or 0) * 200))
+            cur_p = int(ab.get("current_planes") or 0)
+            free_c = max(0, cap - cur_p)
+            if free_c <= 0 or cap <= 0:
+                continue
+            ab_prov = ab.get("province")
+            if ab_prov is None and ab.get("provinces"):
+                ab_prov = ab["provinces"][0]
+            min_d = 9999.0
+            if ab_prov is not None and ref_provs and cd_m is not None:
+                try:
+                    import mapdata
+                    ds = [mapdata.province_distance_km(int(ab_prov), rp, centroids_data=cd_m) for rp in ref_provs]
+                    ds = [d for d in ds if d is not None]
+                    if ds:
+                        min_d = min(ds)
+                except Exception:
+                    pass
+            elif homeland_anchors and ab_prov in homeland_anchors:
+                min_d = 500.0
+            # 仅选本土附近（≤1000km）的前沿机场，避免把飞机推荐转到海外殖民地
+            if min_d <= 1000.0:
+                cand_coastal_ab.append((min_d > 500.0, -free_c, min_d, sid, ab.get("state_name") or _state_name(sid)))
+        if cand_coastal_ab:
+            cand_coastal_ab.sort()
+            front_airbases.append((0, 0, cand_coastal_ab[0][3], cand_coastal_ab[0][4]))
+
     suggested_sid = front_airbases[0][2] if front_airbases else None
     suggested_sname = front_airbases[0][3] if front_airbases else None
 
@@ -1044,15 +1333,17 @@ def find_undefended_ports(
     enemy_divs_by_prov,
     our_front_provs,
     *,
+    major_enemies=None,
     static_ports=None,
     centroids=None,
     limit=3,
 ):
-    """枚举交战敌国当前 0 师驻防的沿海港口（按近海分桶优先、同桶内港口等级降序与距离升序）。"""
+    """枚举交战敌国当前 0 师驻防的沿海港口（按近海分桶 -> Major 敌国优先 -> 港口等级降序 -> 距离升序）。"""
     ports = static_ports if static_ports is not None else load_static_ports()
     if not ports or not enemies:
         return []
     en_set = {str(e).upper() for e in enemies if e}
+    maj_set = {str(e).upper() for e in (major_enemies or ()) if e}
 
     dist_fn = None
     if our_front_provs:
@@ -1061,7 +1352,7 @@ def find_undefended_ports(
             cd = centroids if centroids is not None else mapdata.province_centroids()
             cents = (cd or {}).get("centroids") or {}
             if cents:
-                # 按经度均匀采样最多 16 个我方前沿/控制省锚点，避免单点抽样产生跨洲距离偏差
+                # 按经度均匀采样最多 16 个我方前沿/本土海岸锚点，避免单点抽样产生跨洲距离偏差
                 anchors_xy = []
                 for q in our_front_provs:
                     xy = cents.get(q) or cents.get(str(q))
@@ -1099,6 +1390,7 @@ def find_undefended_ports(
         sid = pinfo.get("state_id")
         cands.append({
             "enemy": owner,
+            "is_major": bool(owner in maj_set),
             "province": int(pid),
             "state_id": sid,
             "state_name": _state_name(sid) if sid is not None else None,
@@ -1112,8 +1404,12 @@ def find_undefended_ports(
             bucket, d_val = 1, 99999.0
         else:
             d_val = float(d)
-            bucket = 0 if d_val <= 1500.0 else (1 if d_val <= 3500.0 else 2)
-        return (bucket, -int(r["naval_base_level"]), d_val, r["province"])
+            bucket = 0 if d_val <= 1200.0 else (1 if d_val <= 2800.0 else 2)
+        maj_prio = 0 if r.get("is_major") else 1
+        # 近海/中海优先大港；超远洋(>2800km)优先距离较近者，避免太平洋港口压过地中海/红海港口
+        if bucket >= 2:
+            return (bucket, maj_prio, d_val, -int(r["naval_base_level"]), r["province"])
+        return (bucket, maj_prio, -int(r["naval_base_level"]), d_val, r["province"])
 
     cands.sort(key=_port_rank)
     return cands[:max(1, int(limit or 3))]
@@ -1274,8 +1570,11 @@ def inspect_front_topology(
             combats_list = []
         timings["combats"] = round((time.perf_counter() - _t) * 1000.0, 2)
 
-        # 4) 切分多连通域战区
+        # 4) 切分多连通域战区（纳入可借道同阵营盟友前沿）
         _t = time.perf_counter()
+        ally_tags = _read_faction_allies(g, me, enemies=enemies)
+        major_tags = _read_major_tags(g)
+        major_enemies = {e for e in target_enemies if e in major_tags}
         theatres_raw = build_theatres(
             me,
             target_enemies,
@@ -1287,6 +1586,7 @@ def inspect_front_topology(
             th_obj.enemy_divs,
             combats_list,
             ring,
+            ally_tags=ally_tags,
             enemy_filter=enemy_tag,
             max_theatres=max_theatres,
         )
@@ -1307,9 +1607,28 @@ def inspect_front_topology(
         )
         timings["supply"] = round((time.perf_counter() - _t) * 1000.0, 2)
 
+        # 预计算无陆地前线时的本土海岸锚点（同时供空军隔海摘要与空防港口测距复用）
+        all_our_front = set()
+        for rt in theatres_raw:
+            all_our_front |= rt.get("_our_front_provs") or set()
+        homeland_anchors = (
+            _capital_homeland_anchors(g, me, ctrl_map, adj, ptype, st2p)
+            if not all_our_front
+            else set()
+        )
+
         # 6) 战区空军摘要
         _t = time.perf_counter()
-        air_summary = summarize_air_theatres(g, me, theatres_raw, p2st=p2st)
+        air_summary = summarize_air_theatres(
+            g,
+            me,
+            theatres_raw,
+            p2st=p2st,
+            ctrl_map=ctrl_map,
+            enemies=target_enemies,
+            major_enemies=major_enemies,
+            homeland_anchors=homeland_anchors,
+        )
         timings["air"] = round((time.perf_counter() - _t) * 1000.0, 2)
 
         # 7) 战机雷达：包围切口 + 空防港口
@@ -1329,17 +1648,14 @@ def inspect_front_topology(
         timings["cuts"] = round((time.perf_counter() - _t) * 1000.0, 2)
 
         _t = time.perf_counter()
-        all_our_front = set()
-        for rt in theatres_raw:
-            all_our_front |= rt.get("_our_front_provs") or set()
-        if not all_our_front:
-            all_our_front = {q for q, t in ctrl_map.items() if t == me and ptype.get(q) == "land"} or set(th_obj.my_divs.keys())
+        port_anchors = all_our_front or homeland_anchors or set(th_obj.my_divs.keys())
         ports = (
             find_undefended_ports(
                 target_enemies,
                 ctrl_map,
                 th_obj.enemy_divs,
-                all_our_front,
+                port_anchors,
+                major_enemies=major_enemies,
                 limit=3,
             )
             if include_ports
