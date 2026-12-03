@@ -149,18 +149,83 @@ class EconomyBuildMixin:
         ps = p.u64(c_obj.ptr + CO_PRODUCTION)
         # 2026-11-22 (P3-4): 预建本国 CBuilding* -> (state_id, state_buildings_map) 反查表，
         # 仅遍历本国自有州（~24 州 / ~72 指针，< 1ms），精确补齐每条建造线的 state / state_name / slots_free。
+        # P3.4: 优先使用 fastmem.read_batch 批读州块与建筑块，不可用/禁加速时自动回落纯 Python 路径。
         bld_to_state = {}
         state_blds = {}
         try:
-            for s in _arr(p, c_obj.ptr, CO_STATES):
-                sid = p.i32(s + ST_ID)
-                bmap = {}
-                for bp in _arr(p, s, ST_BUILDINGS):
-                    bld_to_state[bp] = sid
-                    nm = self._bld_by_id.get(p.i32(bp + BG_TYPE_ID))
-                    if nm:
-                        bmap[nm] = struct.unpack("<h", p.read(bp + BG_LEVEL, 2))[0]
-                state_blds[sid] = bmap
+            state_ptrs = list(_arr(p, c_obj.ptr, CO_STATES))
+            state_bptrs = []
+            state_meta_list = []
+            st_blk_map = {}
+            bld_blk_map = {}
+            if state_ptrs:
+                try:
+                    import fastmem as _fm
+                    st_blks = _fm.read_batch(p, [(s, ST_BUILDINGS + 0x10) for s in state_ptrs])
+                    if st_blks is not None and len(st_blks) == len(state_ptrs):
+                        arr_reqs = []
+                        arr_owners = []
+                        for s, sb in zip(state_ptrs, st_blks):
+                            if sb is not None and len(sb) == ST_BUILDINGS + 0x10:
+                                st_blk_map[s] = sb
+                                sid_b = int(struct.unpack_from("<i", sb, ST_ID)[0])
+                                b_data = struct.unpack_from("<Q", sb, ST_BUILDINGS)[0]
+                                b_cap = struct.unpack_from("<i", sb, ST_BUILDINGS + 8)[0]
+                                b_sz = struct.unpack_from("<i", sb, ST_BUILDINGS + O.PDXARRAY_SIZE)[0]
+                                if 0x10000 < b_data < 0x7F0000000000 and 0 < b_sz <= b_cap <= 512:
+                                    arr_reqs.append((b_data, b_sz * 8))
+                                    arr_owners.append((s, sid_b, b_sz))
+                                else:
+                                    state_meta_list.append((s, sid_b, []))
+                        if arr_reqs:
+                            ab_blks = _fm.read_batch(p, arr_reqs)
+                            if ab_blks is not None and len(ab_blks) == len(arr_reqs):
+                                for (s, sid_b, b_sz), ab in zip(arr_owners, ab_blks):
+                                    if ab is not None and len(ab) == b_sz * 8:
+                                        bps = list(struct.unpack("<%dQ" % b_sz, ab))
+                                        state_meta_list.append((s, sid_b, bps))
+                                        state_bptrs.extend(bp for bp in bps if bp)
+                            else:
+                                st_blk_map = {}
+                                state_meta_list = []
+                        if state_bptrs:
+                            uniq_bps = list(dict.fromkeys(state_bptrs))
+                            bp_blks = _fm.read_batch(p, [(bp, BG_LEVEL + 2) for bp in uniq_bps])
+                            if bp_blks is not None and len(bp_blks) == len(uniq_bps):
+                                for bp, bb in zip(uniq_bps, bp_blks):
+                                    if bb is not None and len(bb) == BG_LEVEL + 2:
+                                        bld_blk_map[bp] = bb
+                except Exception:
+                    st_blk_map = {}
+                    state_meta_list = []
+                    bld_blk_map = {}
+
+            if st_blk_map and len(state_meta_list) == len(state_ptrs):
+                for _s, sid, bps in state_meta_list:
+                    bmap = {}
+                    for bp in bps:
+                        bld_to_state[bp] = sid
+                        bb = bld_blk_map.get(bp)
+                        if bb is not None:
+                            tid_b = int(struct.unpack_from("<i", bb, BG_TYPE_ID)[0])
+                            lv_b = int(struct.unpack_from("<h", bb, BG_LEVEL)[0])
+                        else:
+                            tid_b = p.i32(bp + BG_TYPE_ID)
+                            lv_b = struct.unpack("<h", p.read(bp + BG_LEVEL, 2))[0]
+                        nm = self._bld_by_id.get(tid_b)
+                        if nm:
+                            bmap[nm] = lv_b
+                    state_blds[sid] = bmap
+            else:
+                for s in state_ptrs:
+                    sid = p.i32(s + ST_ID)
+                    bmap = {}
+                    for bp in _arr(p, s, ST_BUILDINGS):
+                        bld_to_state[bp] = sid
+                        nm = self._bld_by_id.get(p.i32(bp + BG_TYPE_ID))
+                        if nm:
+                            bmap[nm] = struct.unpack("<h", p.read(bp + BG_LEVEL, 2))[0]
+                    state_blds[sid] = bmap
         except Exception:
             pass
         _slot_buildings = set()
@@ -181,30 +246,76 @@ class EconomyBuildMixin:
         # NOTE: this array is MIXED, alongside CBuildingProductionLine it also holds
         # CRailwayProductionLine, where +0x70 is NOT a building pointer (reading it
         # produced garbage and an EFAULT). Separate each element by its class.
-        for i, l in enumerate(_arr(p, ps, PS_CONSTRUCTION)):
+        line_ptrs = list(_arr(p, ps, PS_CONSTRUCTION))
+        _vtb = getattr(O, "VT_BUILDING_LINE", None)
+        _vtb_abs = (p.base + _vtb) if _vtb else None
+        line_blk_map = {}
+        line_bld_type_map = {}
+        if line_ptrs:
+            try:
+                import fastmem as _fm
+                l_blks = _fm.read_batch(p, [(l, BL_BUILDING + 8) for l in line_ptrs])
+                if l_blks is not None and len(l_blks) == len(line_ptrs):
+                    extra_b = []
+                    for l, lb in zip(line_ptrs, l_blks):
+                        if lb is not None and len(lb) == BL_BUILDING + 8:
+                            line_blk_map[l] = lb
+                            vp = struct.unpack_from("<Q", lb, 0x00)[0]
+                            if _vtb_abs and vp == _vtb_abs:
+                                bp = struct.unpack_from("<Q", lb, BL_BUILDING)[0]
+                                if bp:
+                                    extra_b.append(bp)
+                    if extra_b:
+                        uniq_eb = list(dict.fromkeys(extra_b))
+                        eb_blks = _fm.read_batch(p, [(bp + BG_TYPE_ID, 4) for bp in uniq_eb])
+                        if eb_blks is not None and len(eb_blks) == len(uniq_eb):
+                            for bp, ebb in zip(uniq_eb, eb_blks):
+                                if ebb is not None and len(ebb) == 4:
+                                    line_bld_type_map[bp] = int(struct.unpack_from("<i", ebb, 0)[0])
+            except Exception:
+                line_blk_map = {}
+                line_bld_type_map = {}
+
+        for i, l in enumerate(line_ptrs):
+            lb = line_blk_map.get(l)
             # 2026-11-22: classify by vptr.  `oi.class_of()` forced the ObjectIndex
             # build (50 s) on the first construction read, which is inside the
             # first snapshot of every cold hoi4_wait_for.
-            _vtb = getattr(O, "VT_BUILDING_LINE", None)
-            cls = "CBuildingProductionLine" if (_vtb and p.u64(l) == p.base + _vtb) else None
-            if cls is None:
-                cls = self.oi.class_of(l)
-            fac = p.i32(l + 0x18)
+            if lb is not None:
+                vp = struct.unpack_from("<Q", lb, 0x00)[0]
+                cls = "CBuildingProductionLine" if (_vtb_abs and vp == _vtb_abs) else None
+                if cls is None:
+                    cls = self.oi.class_of(l)
+                fac = int(struct.unpack_from("<i", lb, 0x18)[0])
+            else:
+                cls = "CBuildingProductionLine" if (_vtb_abs and p.u64(l) == _vtb_abs) else None
+                if cls is None:
+                    cls = self.oi.class_of(l)
+                fac = p.i32(l + 0x18)
             row = {"index": i, "class": cls, "factories": fac}
             if cls == "CBuildingProductionLine":
-                prog = p.i64(l + BL_PROGRESS) / O.FIXED
-                cost = p.i64(l + BL_COST) / O.FIXED
-                rate = p.i64(l + BL_RATE) / O.FIXED
-                b = p.u64(l + BL_BUILDING)
+                if lb is not None:
+                    prog = struct.unpack_from("<q", lb, BL_PROGRESS)[0] / O.FIXED
+                    cost = struct.unpack_from("<q", lb, BL_COST)[0] / O.FIXED
+                    rate = struct.unpack_from("<q", lb, BL_RATE)[0] / O.FIXED
+                    b = struct.unpack_from("<Q", lb, BL_BUILDING)[0]
+                else:
+                    prog = p.i64(l + BL_PROGRESS) / O.FIXED
+                    cost = p.i64(l + BL_COST) / O.FIXED
+                    rate = p.i64(l + BL_RATE) / O.FIXED
+                    b = p.u64(l + BL_BUILDING)
                 # 2026-11-22: was `self.oi.class_of(b) == "CBuilding"`, which is
                 # another ObjectIndex build; the type id lookup already proves the
                 # pointer is a building (a bad pointer raises and is dropped).
                 bld_name = None
                 if b:
-                    try:
-                        bld_name = self._bld_by_id.get(p.i32(b + BG_TYPE_ID))
-                    except Exception:
-                        pass
+                    if b in line_bld_type_map:
+                        bld_name = self._bld_by_id.get(line_bld_type_map[b])
+                    else:
+                        try:
+                            bld_name = self._bld_by_id.get(p.i32(b + BG_TYPE_ID))
+                        except Exception:
+                            pass
                 sid = bld_to_state.get(b) if b else None
                 sname = None
                 sfree = None

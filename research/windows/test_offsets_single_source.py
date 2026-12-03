@@ -77,6 +77,23 @@ check("offsets_win P2 产线实时效率与联队目标空域 PE 1.19.5.0 实证
       and OW.AIR_WING_TARGET_REGION_PTR == 0xC0
       and OW.AIR_STRAT_REGION_VT == 0x29EA078
       and OW.AIR_STRAT_REGION_ID == 0x58)
+check("offsets_win P3 两栖/情报/特别工程/多态外交 PE 1.19.5.0 实证偏移一致",
+      OW.CO_INTELLIGENCE_AGENCY == 0xFC0
+      and OW.CO_OPERATIONS_REAL == 0x15A8
+      and OW.CO_SCIENTIST_POOL == 0xFF0
+      and OW.INVASION_VT_SET_SOURCE == 0x2A85FA0
+      and OW.INVASION_SIZE_SET_SOURCE == 0x60
+      and OW.INVASION_VT_ADD_TARGET == 0x2A86120
+      and OW.INTEL_VT_AGENCY == 0x29FE450
+      and OW.INTEL_AG_UPGRADE_STRIDE == 0x10
+      and OW.INTEL_VT_CREATE == 0x2AA6DA0
+      and OW.INTEL_VT_UPGRADE_CMD == 0x2AA6F20
+      and OW.PROJECT_VT_FACILITY == 0x29EE080
+      and OW.PROJECT_VT_SCIENTIST == 0x29FB128
+      and OW.PROJECT_CHAR_SCIENTIST_PTR == 0xC0
+      and OW.PROJECT_VT_START == 0x2B07E08
+      and OW.DIPLO_ACT_IMPROVE_RELATION_VT == 0x2A08940
+      and OW.DIPLO_ACT_RETURN_EXPEDITIONARY_VT == 0x2A09720)
 
 # 3. profile_1.19.5.0.json 全部 56 个 anchors 与 offsets_win 一一对应无冲突
 prof = json.loads(
@@ -167,6 +184,7 @@ TARGET_MODS = [
     "armyops_win", "events_win", "peacewin", "trade_win", "cmdwin",
     "legality", "airops_win", "navalops_win", "combat", "unitorders",
     "session", "game", "probe", "doctrine", "variant_win",
+    "intel_win", "projects_win",
 ]
 # 仅放行极少数历史未迁/派生表达式常量，其余顶层十六进制常量必须来自 offsets_win / offsets
 ALLOW_LITERAL_HEX = {

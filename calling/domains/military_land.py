@@ -147,11 +147,71 @@ class MilitaryLandMixin:
                 sf_info_cache[1] = self._estimate_special_forces_cap(c.tag)
             return sf_info_cache[1]
 
-        for conv in _arr(p, dep, conv_off):
+        conv_ptrs = list(_arr(p, dep, conv_off))
+        # P3.4: Win32 下批量读取 CMilitaryDeploymentConveyor / Line / Deployment 固定偏移块，
+        # 不可用或 HOI4_NO_FASTMEM=1 时静默回落纯 Python 逐字段路径。
+        conv_blk_map = {}
+        line_ptrs_map = {}
+        line_blk_map = {}
+        md_blk_map = {}
+        if sys.platform == "win32" and conv_ptrs:
             try:
-                h_type, h_id = struct.unpack("<ii", p.read(conv + 0x08, 8))
+                import fastmem as _fm
+                c_blks = _fm.read_batch(p, [(cv, 0x90) for cv in conv_ptrs])
+                if c_blks is not None and len(c_blks) == len(conv_ptrs):
+                    arr_reqs = []
+                    arr_owners = []
+                    for cv, cb in zip(conv_ptrs, c_blks):
+                        if cb is not None and len(cb) == 0x90:
+                            conv_blk_map[cv] = cb
+                            l_data = struct.unpack_from("<Q", cb, 0x78)[0]
+                            l_cap = struct.unpack_from("<i", cb, 0x80)[0]
+                            l_sz = struct.unpack_from("<i", cb, 0x78 + O.PDXARRAY_SIZE)[0]
+                            if 0x10000 < l_data < 0x7F0000000000 and 0 < l_sz <= l_cap <= 512:
+                                arr_reqs.append((l_data, l_sz * 8))
+                                arr_owners.append((cv, l_sz))
+                    all_lns = []
+                    if arr_reqs:
+                        a_blks = _fm.read_batch(p, arr_reqs)
+                        if a_blks is not None and len(a_blks) == len(arr_reqs):
+                            for (cv, l_sz), ab in zip(arr_owners, a_blks):
+                                if ab is not None and len(ab) == l_sz * 8:
+                                    lps = list(struct.unpack("<%dQ" % l_sz, ab))
+                                    line_ptrs_map[cv] = lps
+                                    all_lns.extend(lp for lp in lps if lp)
+                    if all_lns:
+                        uniq_lns = list(dict.fromkeys(all_lns))
+                        ln_blks = _fm.read_batch(p, [(lp, 0x38) for lp in uniq_lns])
+                        all_mds = []
+                        if ln_blks is not None and len(ln_blks) == len(uniq_lns):
+                            for lp, lb in zip(uniq_lns, ln_blks):
+                                if lb is not None and len(lb) == 0x38:
+                                    line_blk_map[lp] = lb
+                                    md_p = struct.unpack_from("<Q", lb, 0x30)[0]
+                                    if md_p >= 0x10000000000:
+                                        all_mds.append(md_p)
+                        if all_mds:
+                            uniq_mds = list(dict.fromkeys(all_mds))
+                            md_blks = _fm.read_batch(p, [(mp + 0x60, 0x58) for mp in uniq_mds])
+                            if md_blks is not None and len(md_blks) == len(uniq_mds):
+                                for mp, mb in zip(uniq_mds, md_blks):
+                                    if mb is not None and len(mb) == 0x58:
+                                        md_blk_map[mp] = mb
             except Exception:
-                continue
+                conv_blk_map = {}
+                line_ptrs_map = {}
+                line_blk_map = {}
+                md_blk_map = {}
+
+        for conv in conv_ptrs:
+            cb = conv_blk_map.get(conv)
+            if cb is not None:
+                h_type, h_id = struct.unpack_from("<ii", cb, 0x08)
+            else:
+                try:
+                    h_type, h_id = struct.unpack("<ii", p.read(conv + 0x08, 8))
+                except Exception:
+                    continue
             row = {"ptr": hex(conv), "handle": [h_type, h_id],
                    "packed_handle": (h_id << 32) | (h_type & 0xFFFFFFFF)}
             # CMilitaryDeploymentConveyor.  The field map is build-specific:
@@ -161,56 +221,94 @@ class MilitaryLandMixin:
             try:
                 if sys.platform == "win32":
                     t_off, prio_off, arr_off = 0x20, 0x50, 0x78
-                    row["deploy_province"] = p.i32(conv + 0x4C)
-                    try:
-                        _ser = int(p.i32(conv + 0x48))
+                    if cb is not None:
+                        row["deploy_province"] = int(struct.unpack_from("<i", cb, 0x4C)[0])
+                        _ser = int(struct.unpack_from("<i", cb, 0x48)[0])
                         if 0 <= _ser <= 1000:
                             row["series"] = _ser
                             row["infinite"] = (_ser == 0)
-                    except Exception:
-                        pass
+                        row["priority"] = int(struct.unpack_from("<i", cb, prio_off)[0])
+                        _tpl_ptr = struct.unpack_from("<Q", cb, t_off)[0]
+                        row["template"] = item_name(p, _tpl_ptr + DT_NAME)
+                        _arr_cap = int(struct.unpack_from("<i", cb, arr_off + 8)[0])
+                        _arr_size = int(struct.unpack_from("<i", cb, arr_off + O.PDXARRAY_SIZE)[0])
+                    else:
+                        row["deploy_province"] = p.i32(conv + 0x4C)
+                        try:
+                            _ser = int(p.i32(conv + 0x48))
+                            if 0 <= _ser <= 1000:
+                                row["series"] = _ser
+                                row["infinite"] = (_ser == 0)
+                        except Exception:
+                            pass
+                        row["priority"] = p.i32(conv + prio_off)
+                        row["template"] = item_name(p, p.u64(conv + t_off) + DT_NAME)
+                        _arr_cap = p.i32(conv + arr_off + 8)
+                        _arr_size = p.i32(conv + arr_off + O.PDXARRAY_SIZE)
                 else:
                     t_off, prio_off, arr_off = 0x18, 0x88, 0x70
-                row["priority"] = p.i32(conv + prio_off)
-                row["template"] = item_name(p, p.u64(conv + t_off) + DT_NAME)
-                # 2026-11-22 (复测 5 §3.10): CPdxArray 布局为 {data +0, cap +8, size +0x0C}；
-                # 旧代码读 `arr_off + 8` 读成了容量 (cap=6) 而非实际长度 (size=5)，导致
-                # `lines: 6` 与 `lines_detail` 5 条长期不一致。现改为读 PDXARRAY_SIZE (+0x0C)。
-                _arr_cap = p.i32(conv + arr_off + 8)
-                _arr_size = p.i32(conv + arr_off + O.PDXARRAY_SIZE)
+                    row["priority"] = p.i32(conv + prio_off)
+                    row["template"] = item_name(p, p.u64(conv + t_off) + DT_NAME)
+                    _arr_cap = p.i32(conv + arr_off + 8)
+                    _arr_size = p.i32(conv + arr_off + O.PDXARRAY_SIZE)
                 row["lines"] = _arr_size
                 row["lines_capacity"] = _arr_cap
                 _rows, _done, _best = [], 0, 0.0
                 _eq_vals = []
-                for _ln in _arr(p, conv, arr_off):
-                    _md = p.u64(_ln + 0x30 if sys.platform == "win32" else _ln + 0x28)
+                _line_list = line_ptrs_map.get(conv) if conv in line_ptrs_map else _arr(p, conv, arr_off)
+                for _ln in _line_list:
+                    lb = line_blk_map.get(_ln)
+                    if lb is not None and sys.platform == "win32":
+                        _md = struct.unpack_from("<Q", lb, 0x30)[0]
+                    else:
+                        _md = p.u64(_ln + 0x30 if sys.platform == "win32" else _ln + 0x28)
                     if not _md or _md < 0x10000000000:
                         continue
-                    _pr = p.u32(_md + 0x60) / 1e5
-                    _lrow = {"line_ptr": hex(_ln), "progress": round(_pr, 3),
-                             "done": _pr >= 0.999}
-                    if sys.platform == "win32":
-                        try:
-                            _eq_raw = int(p.i64(_md + 0x68))
-                            if 0 <= _eq_raw <= 105000:
-                                _eq_r = round(_eq_raw / 1e5, 3)
-                                _lrow["equipment_ratio"] = _eq_r
-                                _eq_vals.append(_eq_r)
-                        except Exception:
-                            pass
-                        try:
-                            _mp_v = int(p.i32(_md + 0xB0))
-                            if 0 <= _mp_v <= 100000:
-                                _lrow["manpower"] = _mp_v
-                        except Exception:
-                            pass
-                    try:
-                        _lt, _li = struct.unpack("<ii", p.read(_ln + 0x08, 8))
+                    mb = md_blk_map.get(_md)
+                    if mb is not None and sys.platform == "win32":
+                        _pr = struct.unpack_from("<I", mb, 0x00)[0] / 1e5
+                        _lrow = {"line_ptr": hex(_ln), "progress": round(_pr, 3),
+                                 "done": _pr >= 0.999}
+                        _eq_raw = int(struct.unpack_from("<q", mb, 0x08)[0])
+                        if 0 <= _eq_raw <= 105000:
+                            _eq_r = round(_eq_raw / 1e5, 3)
+                            _lrow["equipment_ratio"] = _eq_r
+                            _eq_vals.append(_eq_r)
+                        _mp_v = int(struct.unpack_from("<i", mb, 0x50)[0])
+                        if 0 <= _mp_v <= 100000:
+                            _lrow["manpower"] = _mp_v
+                    else:
+                        _pr = p.u32(_md + 0x60) / 1e5
+                        _lrow = {"line_ptr": hex(_ln), "progress": round(_pr, 3),
+                                 "done": _pr >= 0.999}
+                        if sys.platform == "win32":
+                            try:
+                                _eq_raw = int(p.i64(_md + 0x68))
+                                if 0 <= _eq_raw <= 105000:
+                                    _eq_r = round(_eq_raw / 1e5, 3)
+                                    _lrow["equipment_ratio"] = _eq_r
+                                    _eq_vals.append(_eq_r)
+                            except Exception:
+                                pass
+                            try:
+                                _mp_v = int(p.i32(_md + 0xB0))
+                                if 0 <= _mp_v <= 100000:
+                                    _lrow["manpower"] = _mp_v
+                            except Exception:
+                                pass
+                    if lb is not None and sys.platform == "win32":
+                        _lt, _li = struct.unpack_from("<ii", lb, 0x08)
                         if _lt > 0 and _li >= 0:
                             _lrow["handle"] = [_lt, _li]
                             _lrow["packed_handle"] = (_li << 32) | (_lt & 0xFFFFFFFF)
-                    except Exception:
-                        pass
+                    else:
+                        try:
+                            _lt, _li = struct.unpack("<ii", p.read(_ln + 0x08, 8))
+                            if _lt > 0 and _li >= 0:
+                                _lrow["handle"] = [_lt, _li]
+                                _lrow["packed_handle"] = (_li << 32) | (_lt & 0xFFFFFFFF)
+                        except Exception:
+                            pass
                     _rows.append(_lrow)
                     _best = max(_best, _pr)
                     _done += 1 if _pr >= 0.999 else 0
@@ -378,7 +476,6 @@ class MilitaryLandMixin:
         The defaults are therefore: capital state, 2 lines, priority 2 (highest),
         unlimited series. Raise `lines` only when the rifle stockpile is large.
         """
-        p = self.p
         c = self._c(tag)
         from commands import COMMANDS as _CMDS
         # 2026-11-22 (复测 5 §3.11): 支持指定已有传送带指针直接加线，不再被迫新建传送带

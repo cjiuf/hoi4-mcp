@@ -473,6 +473,8 @@ def airbase_wings(g, tag=None):
                 "airbases": [], "by_wing_ptr": {}, "state_provinces": state_provinces}
 
     # 3. 遍历 CAirBaseManager + 0x90 中的各州 CAirBase*
+    # P3.4: 先收集本国全部机场联队指针，再用 fastmem.read_batch 一次性批量读入固定偏移块与目标空域，
+    # 不可用或禁用（HOI4_NO_FASTMEM=1）时自动无缝回落至纯 Python 逐字段读取。
     airbases = []
     by_wing_ptr = {}
     try:
@@ -490,6 +492,8 @@ def airbase_wings(g, tag=None):
         return {"ok": bool(state_provinces), "tag": c.tag, "tag_id": tid,
                 "airbases": [], "by_wing_ptr": {}, "state_provinces": state_provinces}
 
+    collected_abs = []
+    all_wing_ptrs = []
     for sid, ab in enumerate(ab_ptrs):
         if not _heap_ptr(ab):
             continue
@@ -511,11 +515,7 @@ def airbase_wings(g, tag=None):
 
         provs = list(state_provinces.get(sid) or ())
         main_prov = provs[0] if provs else None
-        ab_wings = []
-        transport_planes = 0
-        avail_paradrop_planes = 0
-        max_transport_range = None
-
+        pool_wings = []
         for pool in pools:
             if not _heap_ptr(pool):
                 continue
@@ -531,10 +531,90 @@ def airbase_wings(g, tag=None):
                 w_ptrs = struct.unpack("<%dQ" % w_sz, p.read(w_data, w_sz * 8))
             except Exception:
                 continue
-
             for w in w_ptrs:
-                if not _heap_ptr(w):
-                    continue
+                if _heap_ptr(w):
+                    pool_wings.append((wtype, can_para, w))
+                    all_wing_ptrs.append(w)
+        if pool_wings:
+            collected_abs.append((sid, provs, main_prov, pool_wings))
+
+    # 批量读取所有 CAirWing 的 [0x00..0xC8) 固定块 + WING_RANGE(0x500, 8B) 及目标 CStrategicRegion+0x58
+    wing_head_map = {}
+    wing_range_map = {}
+    sr_id_map = {}
+    if all_wing_ptrs:
+        try:
+            import fastmem as _fm
+            uniq_w = list(dict.fromkeys(all_wing_ptrs))
+            reqs = []
+            for w in uniq_w:
+                reqs.append((w, 0xC8))
+                reqs.append((w + WING_RANGE, 8))
+            blks = _fm.read_batch(p, reqs)
+            if blks is not None and len(blks) == len(reqs):
+                sr_ptrs = []
+                for idx, w in enumerate(uniq_w):
+                    hblk = blks[idx * 2]
+                    rblk = blks[idx * 2 + 1]
+                    if hblk is not None and len(hblk) == 0xC8:
+                        wing_head_map[w] = hblk
+                        sr_p = struct.unpack_from("<Q", hblk, WING_TARGET_REGION_PTR)[0]
+                        if _heap_ptr(sr_p):
+                            sr_ptrs.append(sr_p)
+                    if rblk is not None and len(rblk) == 8:
+                        wing_range_map[w] = rblk
+                if sr_ptrs:
+                    uniq_sr = list(dict.fromkeys(sr_ptrs))
+                    sr_blks = _fm.read_batch(p, [(srp + STRAT_REGION_ID, 4) for srp in uniq_sr])
+                    if sr_blks is not None and len(sr_blks) == len(uniq_sr):
+                        for srp, sb in zip(uniq_sr, sr_blks):
+                            if sb is not None and len(sb) == 4:
+                                sr_id_map[srp] = struct.unpack_from("<i", sb, 0)[0]
+        except Exception:
+            wing_head_map = {}
+            wing_range_map = {}
+            sr_id_map = {}
+
+    for sid, provs, main_prov, pool_wings in collected_abs:
+        ab_wings = []
+        transport_planes = 0
+        avail_paradrop_planes = 0
+        max_transport_range = None
+
+        for wtype, can_para, w in pool_wings:
+            hblk = wing_head_map.get(w)
+            rblk = wing_range_map.get(w)
+            if hblk is not None:
+                handle = struct.unpack_from("<Q", hblk, 0x18)[0]
+                planes = int(struct.unpack_from("<I", hblk, WING_PLANES)[0])
+                mission = int(struct.unpack_from("<I", hblk, WING_MISSION)[0])
+                mission_on = bool(struct.unpack_from("<I", hblk, WING_MISSION_ON)[0])
+                busy_flag = int(hblk[WING_BUSY_0x79])
+                min_c = int(struct.unpack_from("<i", hblk, WING_MIN_0x60)[0])
+                cur_c = int(struct.unpack_from("<i", hblk, WING_CUR_0x64)[0])
+                if rblk is not None:
+                    rng_raw = int(struct.unpack_from("<q", rblk, 0)[0])
+                    rng = round(rng_raw / 100000.0, 1) if (0 < rng_raw < 10_000_000_000) else None
+                else:
+                    rng = _read_wing_range_km(p, w)
+                sr_ptr = struct.unpack_from("<Q", hblk, WING_TARGET_REGION_PTR)[0]
+                tgt_reg = None
+                if _heap_ptr(sr_ptr):
+                    rid = sr_id_map.get(sr_ptr)
+                    if rid is None:
+                        try:
+                            rid = int(p.i32(sr_ptr + STRAT_REGION_ID))
+                        except Exception:
+                            rid = None
+                    if rid is not None and 0 < rid < 10000:
+                        tgt_reg = int(rid)
+                if tgt_reg is None:
+                    tr_h = struct.unpack_from("<Q", hblk, WING_TRANSFER_TARGET)[0]
+                    if tr_h:
+                        tr_rid = int(struct.unpack_from("<i", hblk, WING_TRANSFER_REGION)[0])
+                        if 0 < tr_rid < 10000:
+                            tgt_reg = tr_rid
+            else:
                 try:
                     handle = p.u64(w + 0x18)
                     planes = int(p.u32(w + WING_PLANES))
@@ -544,40 +624,41 @@ def airbase_wings(g, tag=None):
                     min_c = int(p.i32(w + WING_MIN_0x60))
                     cur_c = int(p.i32(w + WING_CUR_0x64))
                     rng = _read_wing_range_km(p, w)
+                    tgt_reg = _read_wing_target_region(p, w)
                 except Exception:
                     continue
-                para_ready = bool(
-                    can_para and planes > 0 and mission == 0
-                    and busy_flag == 0 and cur_c >= min_c
-                )
-                is_transport = bool(can_para or str(wtype).startswith("transport"))
-                if is_transport:
-                    transport_planes += planes
-                    if para_ready:
-                        avail_paradrop_planes += planes
-                        if rng is not None:
-                            max_transport_range = max(max_transport_range or 0.0, rng)
-                    elif rng is not None and max_transport_range is None:
-                        max_transport_range = rng
-                wmeta = {
-                    "ptr": hex(w),
-                    "handle": hex(handle),
-                    "id": handle >> 32,
-                    "type": wtype,
-                    "planes": planes,
-                    "mission": mission,
-                    "mission_name": mission_name(mission),
-                    "mission_on": mission_on,
-                    "target_region": _read_wing_target_region(p, w),
-                    "range_km": rng,
-                    "air_base_state": sid,
-                    "air_base_province": main_prov,
-                    "air_base_provinces": provs,
-                    "can_paradrop": can_para,
-                    "paradrop_ready": para_ready,
-                }
-                by_wing_ptr[int(w)] = wmeta
-                ab_wings.append(wmeta)
+            para_ready = bool(
+                can_para and planes > 0 and mission == 0
+                and busy_flag == 0 and cur_c >= min_c
+            )
+            is_transport = bool(can_para or str(wtype).startswith("transport"))
+            if is_transport:
+                transport_planes += planes
+                if para_ready:
+                    avail_paradrop_planes += planes
+                    if rng is not None:
+                        max_transport_range = max(max_transport_range or 0.0, rng)
+                elif rng is not None and max_transport_range is None:
+                    max_transport_range = rng
+            wmeta = {
+                "ptr": hex(w),
+                "handle": hex(handle),
+                "id": handle >> 32,
+                "type": wtype,
+                "planes": planes,
+                "mission": mission,
+                "mission_name": mission_name(mission),
+                "mission_on": mission_on,
+                "target_region": tgt_reg,
+                "range_km": rng,
+                "air_base_state": sid,
+                "air_base_province": main_prov,
+                "air_base_provinces": provs,
+                "can_paradrop": can_para,
+                "paradrop_ready": para_ready,
+            }
+            by_wing_ptr[int(w)] = wmeta
+            ab_wings.append(wmeta)
 
         if ab_wings:
             airbases.append({

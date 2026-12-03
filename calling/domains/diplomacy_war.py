@@ -29,7 +29,6 @@ class DiplomacyWarMixin:
         p = self.p
         c = self._c(tag)
         self._load_tags()
-        ptrs = self.country_ptrs()
         idx_to_tag = {}
         for tid, t in enumerate(self._tags):
             if t and t != "---":
@@ -627,7 +626,7 @@ class DiplomacyWarMixin:
                 src = tag or self.player().tag
                 _c = self.country(src)
                 cur_pp = _c.political_power
-                tgt = self.country(target_tag)
+                self.country(target_tag)
                 # 2026-11-26: O(1) 直读当前发起国正当化，杜绝 0 正当化时触发 3.8 GB 全堆扫描
                 acts = [x for x in _D.justifying_fast(self, tag=src)
                         if x.get("from") == src and
@@ -817,3 +816,153 @@ class DiplomacyWarMixin:
                     **_diplo_summary,
                     "warnings": readiness.get("warnings") or []}
         raise NotImplementedError("declare_war requires Windows PE 1.19.5.0")
+
+    # ------------------------------------------------------- P3.3 通用多态外交动作
+    @staticmethod
+    def diplomatic_actions_catalog():
+        """纯只读列出全部 19 项通用多态外交动作规格（0 注入）。"""
+        import cmdwin
+        return cmdwin.diplomatic_actions_catalog()
+
+    def diplomatic_action(self, action, target_tag, tag=None, dry_run=False,
+                          force=True, verify_can_execute=False):
+        """发送通用多态外交动作（改善关系/互不侵犯/军通/停靠权/机场权/保独/呼唤盟友/禁运/武官/傀儡等）。"""
+        if sys.platform != "win32":
+            return {"ok": False, "error": "diplomatic_action requires Windows PE 1.19.5.0"}
+        import cmdwin
+        src = self._c(tag)
+        tgt_u = str(target_tag or "").strip().upper()
+        if not tgt_u:
+            return {"ok": False, "error": "target_tag is required"}
+        try:
+            tgt = self.country(tgt_u)
+        except Exception as exc:
+            return {"ok": False, "error": "invalid target_tag %r: %s" % (tgt_u, exc)}
+        res = cmdwin.send_diplomatic_action(
+            self,
+            action,
+            tgt.tag_id,
+            from_id=src.tag_id,
+            dry_run=bool(dry_run),
+            force=bool(force),
+            verify_can_execute=bool(verify_can_execute),
+        )
+        res["from_tag"] = src.tag
+        res["target_tag"] = tgt.tag
+        return res
+
+    # ------------------------------------------------------- P3.2 情报机构（La Résistance）
+    def agency_status(self, tag=None):
+        """纯只读 0 注入：读取情报机构、升级进度、特工与行动状态。"""
+        import intel_win
+        return intel_win.agency_status(self, tag=tag)
+
+    def agency_upgrade_catalog(self, tag=None):
+        """纯只读 0 注入：枚举情报机构可升级项目录及当前已完成等级。"""
+        import intel_win
+        return intel_win.agency_upgrade_catalog(self, tag=tag)
+
+    def create_intelligence_agency(self, tag=None, dry_run=False):
+        """创建情报机构（PE 1.19.5.0 原生 CIntelligenceAgencyCreationCommand）。"""
+        import intel_win
+        return intel_win.create_intelligence_agency(self, tag=tag, dry_run=dry_run)
+
+    def cancel_agency_creation(self, tag=None, dry_run=False):
+        """取消正在创建中的情报机构。"""
+        import intel_win
+        return intel_win.cancel_agency_creation(self, tag=tag, dry_run=dry_run)
+
+    def upgrade_intelligence_agency(self, upgrade_key, tag=None, queue=False,
+                                    queue_index=0, dry_run=False):
+        """启动或排队情报机构升级。"""
+        import intel_win
+        return intel_win.upgrade_intelligence_agency(
+            self, upgrade_key, tag=tag, queue=queue, queue_index=queue_index, dry_run=dry_run
+        )
+
+    def recruit_operative(self, operative_handle, tag=None, dry_run=False):
+        """招募一名候选特工。"""
+        import intel_win
+        return intel_win.recruit_operative(self, operative_handle, tag=tag, dry_run=dry_run)
+
+    def become_spymaster(self, tag=None, dry_run=False):
+        """成为阵营间谍头子。"""
+        import intel_win
+        return intel_win.become_spymaster(self, tag=tag, dry_run=dry_run)
+
+    def create_operation(self, operation_id, target_tag, operative_handles=None,
+                         auto_commence=False, auto_repeat=False, tag=None, dry_run=False):
+        """发起秘密行动（合作政府/渗透/窃取蓝图等）。"""
+        import intel_win
+        return intel_win.create_operation(
+            self, operation_id, target_tag,
+            operative_handles=operative_handles,
+            auto_commence=auto_commence, auto_repeat=auto_repeat,
+            tag=tag, dry_run=dry_run,
+        )
+
+    def launch_operation(self, operation_handle, tag=None, dry_run=False):
+        """启动已就绪的秘密行动。"""
+        import intel_win
+        return intel_win.launch_operation(self, operation_handle, tag=tag, dry_run=dry_run)
+
+    def set_operative_mission(self, operative_handles, mission, target_tag=None,
+                              target_state=None, tag=None, dry_run=False):
+        """指派特工执行建网/反谍/镇压/外交施压等任务。"""
+        import intel_win
+        return intel_win.set_operative_mission(
+            self, operative_handles, mission,
+            target_tag=target_tag, target_state=target_state,
+            tag=tag, dry_run=dry_run,
+        )
+
+    # ------------------------------------------------------- P3.3 实验设施与特别工程
+    def special_projects_status(self, tag=None, project_limit=64):
+        """纯只读 0 注入：读取实验设施、科学家与特别工程槽位总览。"""
+        import projects_win
+        return projects_win.special_projects_status(self, tag=tag, project_limit=project_limit)
+
+    def recruit_scientist(self, character_handle, tag=None, dry_run=False):
+        """招募科学家。"""
+        import projects_win
+        return projects_win.recruit_scientist(self, character_handle, tag=tag, dry_run=dry_run)
+
+    def attach_scientist(self, facility_handle, scientist_handle, flag=0,
+                         tag=None, dry_run=False):
+        """将科学家派驻至指定实验设施。"""
+        import projects_win
+        return projects_win.attach_scientist(
+            self, facility_handle, scientist_handle, flag=flag, tag=tag, dry_run=dry_run
+        )
+
+    def unattach_scientist(self, scientist_handle, facility_handle,
+                           tag=None, dry_run=False):
+        """将科学家从实验设施撤离。"""
+        import projects_win
+        return projects_win.unattach_scientist(
+            self, scientist_handle, facility_handle, tag=tag, dry_run=dry_run
+        )
+
+    def start_special_project(self, facility_handle, project_handle,
+                              tag=None, dry_run=False):
+        """在实验设施中启动特别工程。"""
+        import projects_win
+        return projects_win.start_special_project(
+            self, facility_handle, project_handle, tag=tag, dry_run=dry_run
+        )
+
+    def stop_special_project(self, project_instance_handle, tag=None, dry_run=False):
+        """中止进行中的特别工程。"""
+        import projects_win
+        return projects_win.stop_special_project(
+            self, project_instance_handle, tag=tag, dry_run=dry_run
+        )
+
+    def select_prototype_reward(self, project_instance_handle, reward_id,
+                                option_index=0, tag=None, dry_run=False):
+        """选择特别工程原型迭代奖励选项。"""
+        import projects_win
+        return projects_win.select_prototype_reward(
+            self, project_instance_handle, reward_id,
+            option_index=option_index, tag=tag, dry_run=dry_run,
+        )

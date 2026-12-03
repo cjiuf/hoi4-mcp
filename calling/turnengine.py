@@ -70,12 +70,31 @@ ALLOWED_ACTIONS = {
     "paradrop",
     "arm_paradrop_assault",
     "disarm_paradrop_assault",
+    "naval_invasion",
+    "arm_coastal_assault",
+    "disarm_coastal_assault",
     "air_mission",
     "air_transfer",
     "naval_mission",
     "justify_wargoal",
     "declare_war",
+    # 情报机构（La Résistance）
+    "create_intelligence_agency",
+    "upgrade_intelligence_agency",
+    "recruit_operative",
+    "become_spymaster",
+    "create_operation",
+    "launch_operation",
+    "set_operative_mission",
+    # 实验设施与特别工程
+    "recruit_scientist",
+    "attach_scientist",
+    "unattach_scientist",
+    "start_special_project",
+    "stop_special_project",
+    "select_prototype_reward",
     # 外交与和会
+    "diplomatic_action",
     "peace_demands",
     "peace_finish",
     # 时钟节奏与红点门禁签收
@@ -90,7 +109,7 @@ ALLOWED_ACTIONS = {
     "ack_autopilot",
 }
 
-# 允许的只读按需深查（逃生舱）主题（25 个，含 equipment_designer / front_topology / autopilot / strategy_catalog / idea_catalog）
+# 允许的只读按需深查（逃生舱）主题（28 个，含 diplomatic_actions / intelligence / special_projects / equipment_designer / front_topology）
 ALLOWED_INSPECT_TOPICS = {
     "country",
     "events",
@@ -105,6 +124,9 @@ ALLOWED_INSPECT_TOPICS = {
     "combat",
     "front_topology",
     "equipment_designer",
+    "intelligence",
+    "special_projects",
+    "diplomatic_actions",
     "stockpile",
     "resources",
     "state",
@@ -505,6 +527,195 @@ ACTION_SPECS = {
         "aliases": {},
         "types": {"reason": "str"},
     },
+    "naval_invasion": {
+        "required": ("orders_group", "source", "target"),
+        "optional": ("divisions", "order_id", "confirm", "dry_run", "replace_existing", "allow_duplicate"),
+        "aliases": {"army": "orders_group", "source_province": "source", "target_province": "target"},
+        "types": {
+            "orders_group": "int_or_str",
+            "source": "pos_int",
+            "target": "pos_int",
+            "divisions": "list_str",
+            "order_id": "nonneg_int",
+            "confirm": "bool",
+            "dry_run": "bool",
+            "replace_existing": "bool",
+            "allow_duplicate": "bool",
+        },
+    },
+    "arm_coastal_assault": {
+        "required": ("naval_orders_group", "naval_source_province", "naval_target_province", "target_enemy"),
+        "optional": (
+            "sea_regions",
+            "min_naval_supremacy",
+            "paradrop_orders_group",
+            "paradrop_source_province",
+            "paradrop_target_province",
+            "naval_order_id",
+            "air_region",
+            "min_air_superiority",
+            "min_transport_planes",
+            "dry_run",
+        ),
+        "aliases": {
+            "orders_group": "naval_orders_group",
+            "army": "naval_orders_group",
+            "source_province": "naval_source_province",
+            "source": "naval_source_province",
+            "target_province": "naval_target_province",
+            "target": "naval_target_province",
+            "order_id": "naval_order_id",
+            "enemy": "target_enemy",
+            "enemy_tag": "target_enemy",
+        },
+        "types": {
+            "naval_orders_group": "int_or_str",
+            "naval_source_province": "pos_int",
+            "naval_target_province": "pos_int",
+            "naval_order_id": "nonneg_int",
+            "target_enemy": "str",
+            "sea_regions": "list_int",
+            "min_naval_supremacy": "float",
+            "paradrop_orders_group": "int_or_str",
+            "paradrop_source_province": "pos_int",
+            "paradrop_target_province": "pos_int",
+            "air_region": "pos_int",
+            "min_air_superiority": "float",
+            "min_transport_planes": "pos_int",
+            "dry_run": "bool",
+        },
+    },
+    "disarm_coastal_assault": {
+        "required": (),
+        "optional": ("reason",),
+        "aliases": {},
+        "types": {"reason": "str"},
+    },
+    "create_intelligence_agency": {
+        "required": (),
+        "optional": ("dry_run",),
+        "aliases": {},
+        "types": {"dry_run": "bool"},
+    },
+    "upgrade_intelligence_agency": {
+        "required": ("upgrade",),
+        "optional": ("queue", "queue_index", "dry_run"),
+        "aliases": {"key": "upgrade", "upgrade_key": "upgrade"},
+        "types": {"upgrade": "str", "queue": "bool", "queue_index": "nonneg_int", "dry_run": "bool"},
+    },
+    "recruit_operative": {
+        "required": ("operative",),
+        "optional": ("dry_run",),
+        "aliases": {"operative_handle": "operative", "handle": "operative"},
+        "types": {"operative": "variant_ref", "dry_run": "bool"},
+    },
+    "become_spymaster": {
+        "required": (),
+        "optional": ("dry_run",),
+        "aliases": {},
+        "types": {"dry_run": "bool"},
+    },
+    "create_operation": {
+        "required": ("operation_id", "target"),
+        "optional": ("operatives", "auto_commence", "auto_repeat", "dry_run"),
+        "aliases": {"operation": "operation_id", "target_tag": "target", "operative_handles": "operatives"},
+        "types": {
+            "operation_id": "pos_int",
+            "target": "str",
+            "operatives": "handle_list",
+            "auto_commence": "bool",
+            "auto_repeat": "bool",
+            "dry_run": "bool",
+        },
+    },
+    "launch_operation": {
+        "required": ("operation_handle",),
+        "optional": ("dry_run",),
+        "aliases": {"handle": "operation_handle"},
+        "types": {"operation_handle": "variant_ref", "dry_run": "bool"},
+    },
+    "set_operative_mission": {
+        "required": ("operatives", "mission"),
+        "optional": ("target_tag", "target_state", "dry_run"),
+        "aliases": {"operative_handles": "operatives", "target": "target_tag", "state": "target_state"},
+        "types": {
+            "operatives": "handle_list",
+            "mission": "int_or_str",
+            "target_tag": "str",
+            "target_state": "pos_int",
+            "dry_run": "bool",
+        },
+    },
+    "recruit_scientist": {
+        "required": ("character",),
+        "optional": ("dry_run",),
+        "aliases": {"character_handle": "character", "scientist": "character", "handle": "character"},
+        "types": {"character": "variant_ref", "dry_run": "bool"},
+    },
+    "attach_scientist": {
+        "required": ("facility", "scientist"),
+        "optional": ("flag", "dry_run"),
+        "aliases": {"facility_handle": "facility", "scientist_handle": "scientist"},
+        "types": {"facility": "variant_ref", "scientist": "variant_ref", "flag": "nonneg_int", "dry_run": "bool"},
+    },
+    "unattach_scientist": {
+        "required": ("scientist", "facility"),
+        "optional": ("dry_run",),
+        "aliases": {"scientist_handle": "scientist", "facility_handle": "facility"},
+        "types": {"scientist": "variant_ref", "facility": "variant_ref", "dry_run": "bool"},
+    },
+    "start_special_project": {
+        "required": ("facility", "project"),
+        "optional": ("dry_run",),
+        "aliases": {"facility_handle": "facility", "project_handle": "project"},
+        "types": {"facility": "variant_ref", "project": "variant_ref", "dry_run": "bool"},
+    },
+    "stop_special_project": {
+        "required": ("project",),
+        "optional": ("dry_run",),
+        "aliases": {"project_instance_handle": "project", "project_handle": "project", "handle": "project"},
+        "types": {"project": "variant_ref", "dry_run": "bool"},
+    },
+    "select_prototype_reward": {
+        "required": ("project", "reward_id"),
+        "optional": ("option_index", "dry_run"),
+        "aliases": {"project_instance_handle": "project", "option": "option_index", "index": "option_index"},
+        "types": {
+            "project": "variant_ref",
+            "reward_id": "nonneg_int",
+            "option_index": "nonneg_int",
+            "dry_run": "bool",
+        },
+    },
+    "diplomatic_action": {
+        "required": ("action", "target"),
+        "optional": ("dry_run", "force"),
+        "aliases": {"target_tag": "target", "kind": "action"},
+        "types": {"action": "str", "target": "str", "dry_run": "bool", "force": "bool"},
+        "enums": {
+            "action": (
+                "improve_relation",
+                "non_aggression_pact",
+                "military_access",
+                "offer_military_access",
+                "guarantee",
+                "docking_rights",
+                "offer_docking_rights",
+                "air_base_access",
+                "offer_air_base_access",
+                "call_ally",
+                "join_ally",
+                "embargo",
+                "send_attache",
+                "recall_volunteers",
+                "boost_party_popularity",
+                "increase_autonomy",
+                "reduce_autonomy",
+                "request_puppet_forces",
+                "return_expeditionary_forces",
+            ),
+        },
+    },
     "air_mission": {
         "required": (),
         "optional": ("wings", "mission", "flag1", "flag2"),
@@ -721,6 +932,16 @@ def _check_arg_type(kind, val):
         ):
             return True, [int(val[0]), int(val[1])], None
         return False, val, "必须是变体名、整数句柄或 [70, id] 列表"
+    if kind == "handle_list":
+        if not isinstance(val, list):
+            return False, val, "必须是句柄/键名列表"
+        coerced = []
+        for item in val:
+            ok_i, ci, _ = _check_arg_type("variant_ref", item)
+            if not ok_i:
+                return False, val, "列表元素必须是字符串、整数句柄或 [type, id]"
+            coerced.append(ci)
+        return True, coerced, None
     return True, val, None
 
 
@@ -1870,6 +2091,32 @@ def _run_inspect_one(g, topic, q, tag):
             include_obsolete=bool(q.get("include_obsolete", False)),
             include_modules=bool(q.get("include_modules", False)),
         )
+    if topic == "intelligence":
+        import intel_win as _iw
+        out_in = _iw.agency_status(g, tag=tag)
+        if isinstance(out_in, dict):
+            out_in["mission_types"] = sorted(_iw.OPERATIVE_MISSION_TYPES)
+            out_in["known_operations"] = sorted(_iw.KNOWN_OPERATIONS)
+            if bool(q.get("all") or q.get("full")):
+                out_in["upgrade_catalog"] = _iw.agency_upgrade_catalog(g, tag=tag)
+        return out_in
+    if topic == "special_projects":
+        import projects_win as _pw
+        return _pw.special_projects_status(
+            g,
+            tag=tag,
+            project_limit=int(q.get("limit") or (128 if q.get("full") else 48)),
+        )
+    if topic == "diplomatic_actions":
+        import cmdwin as _cw
+        cat = _cw.diplomatic_actions_catalog()
+        return {
+            "ok": True,
+            "count": len(cat),
+            "actions": cat,
+            "high_impact_actions": ["call_ally", "join_ally", "guarantee"],
+            "note": "全部 19 项通用多态外交动作；对 call_ally/join_ally/guarantee 等高战略影响动作建议先传 dry_run=true 预检。",
+        }
     if topic == "stockpile":
         st = g.equipment_stockpile(tag, limit=40)
         return st
@@ -1899,7 +2146,16 @@ def _run_inspect_one(g, topic, q, tag):
     if topic == "navy":
         import navalops_win
         fleets = navalops_win.naval_fleets(g, tag)
-        return {"count": len(fleets), "fleets": fleets[:20]}
+        out_nav = {"count": len(fleets), "fleets": fleets[:20]}
+        tgt_inv = q.get("target") or q.get("enemy_tag")
+        if tgt_inv and hasattr(g, "naval_invasion_targets"):
+            try:
+                out_nav["naval_invasion_targets"] = g.naval_invasion_targets(
+                    target_tag=str(tgt_inv).upper(), tag=tag, limit=30
+                )
+            except Exception:
+                pass
+        return out_nav
     if topic == "paradrop_targets":
         og = q.get("orders_group") or q.get("army")
         if isinstance(og, str) and og.strip():
@@ -1916,6 +2172,7 @@ def _run_inspect_one(g, topic, q, tag):
             try:
                 import paradrop_sm as _psm_pt
                 res_pt["paradrop_assault"] = _psm_pt.paradrop_assault_status(g, tag=tag)
+                res_pt["coastal_assault"] = _psm_pt.coastal_assault_status(g, tag=tag)
             except Exception:
                 pass
         return res_pt
@@ -2499,6 +2756,137 @@ def _dispatch_action(g, op, args, tag):
             g,
             tag=t,
             reason=str(args.get("reason") or "manual_disarm"),
+        )
+    if op == "naval_invasion":
+        og_raw = args["orders_group"]
+        divs_raw = args.get("divisions")
+        divs_ptrs = (
+            [int(x, 16) if isinstance(x, str) and x.lower().startswith("0x") else int(x) for x in divs_raw]
+            if divs_raw else None
+        )
+        return g.naval_invasion(
+            og_raw,
+            source_province=int(args["source"]),
+            target_province=int(args["target"]),
+            divisions=divs_ptrs,
+            order_id=int(args.get("order_id") or 0),
+            confirm=bool(args.get("confirm", False)),
+            dry_run=bool(args.get("dry_run", False)),
+            replace_existing=bool(args.get("replace_existing", False)),
+            allow_duplicate=bool(args.get("allow_duplicate", False)),
+            tag=t,
+        )
+    if op == "arm_coastal_assault":
+        import paradrop_sm as _psm
+        return _psm.arm_coastal_assault(
+            g,
+            naval_orders_group=args["naval_orders_group"],
+            naval_source_province=int(args["naval_source_province"]),
+            naval_target_province=int(args["naval_target_province"]),
+            target_enemy=str(args["target_enemy"]).upper(),
+            naval_order_id=int(args.get("naval_order_id") or 0),
+            sea_regions=args.get("sea_regions"),
+            min_naval_supremacy=float(args.get("min_naval_supremacy", 0.50)),
+            paradrop_orders_group=args.get("paradrop_orders_group"),
+            paradrop_source_province=args.get("paradrop_source_province"),
+            paradrop_target_province=args.get("paradrop_target_province"),
+            air_region=args.get("air_region"),
+            min_air_superiority=float(args.get("min_air_superiority", 0.70)),
+            min_transport_planes=int(args.get("min_transport_planes", 50)),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "disarm_coastal_assault":
+        import paradrop_sm as _psm
+        return _psm.disarm_coastal_assault(
+            g,
+            tag=t,
+            reason=str(args.get("reason") or "manual_disarm"),
+        )
+    if op == "create_intelligence_agency":
+        return g.create_intelligence_agency(tag=t, dry_run=bool(args.get("dry_run", False)))
+    if op == "upgrade_intelligence_agency":
+        return g.upgrade_intelligence_agency(
+            args["upgrade"],
+            tag=t,
+            queue=bool(args.get("queue", False)),
+            queue_index=int(args.get("queue_index") or 0),
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "recruit_operative":
+        return g.recruit_operative(
+            args["operative"], tag=t, dry_run=bool(args.get("dry_run", False))
+        )
+    if op == "become_spymaster":
+        return g.become_spymaster(tag=t, dry_run=bool(args.get("dry_run", False)))
+    if op == "create_operation":
+        return g.create_operation(
+            int(args["operation_id"]),
+            str(args["target"]).upper(),
+            operative_handles=args.get("operatives"),
+            auto_commence=bool(args.get("auto_commence", False)),
+            auto_repeat=bool(args.get("auto_repeat", False)),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "launch_operation":
+        return g.launch_operation(
+            args["operation_handle"], tag=t, dry_run=bool(args.get("dry_run", False))
+        )
+    if op == "set_operative_mission":
+        return g.set_operative_mission(
+            args["operatives"],
+            args["mission"],
+            target_tag=args.get("target_tag"),
+            target_state=args.get("target_state"),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "recruit_scientist":
+        return g.recruit_scientist(
+            args["character"], tag=t, dry_run=bool(args.get("dry_run", False))
+        )
+    if op == "attach_scientist":
+        return g.attach_scientist(
+            args["facility"],
+            args["scientist"],
+            flag=int(args.get("flag") or 0),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "unattach_scientist":
+        return g.unattach_scientist(
+            args["scientist"],
+            args["facility"],
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "start_special_project":
+        return g.start_special_project(
+            args["facility"],
+            args["project"],
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "stop_special_project":
+        return g.stop_special_project(
+            args["project"], tag=t, dry_run=bool(args.get("dry_run", False))
+        )
+    if op == "select_prototype_reward":
+        return g.select_prototype_reward(
+            args["project"],
+            int(args["reward_id"]),
+            option_index=int(args.get("option_index") or 0),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "diplomatic_action":
+        return g.diplomatic_action(
+            str(args["action"]).lower(),
+            str(args["target"]).upper(),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+            force=bool(args.get("force", True)),
         )
     if op == "air_mission":
         return g.air_mission(

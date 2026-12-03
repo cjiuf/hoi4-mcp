@@ -34,18 +34,12 @@ def _turn_brief(a):
 
 @tool(
     "hoi4_inspect",
-    "Bounded read-only escape hatch (max 3 queries per call) for deep inspection "
-    "when hoi4_turn_brief lacks detail. Allowed topics: country, events, "
-    "selectable_focuses, research_available (includes start_year/ahead_years/cost_days), "
-    "advisors, idea_catalog (unified laws/ideas/advisors with slot & cost), decisions, "
-    "armies, templates (division template composition & real engine paradrop counts), "
-    "war_readiness, combat, front_topology (read-only theatre topology, bubbles, supply "
-    "bottlenecks, air cover & encirclement/port opportunities), equipment_designer "
-    "(read-only land/air/naval variants, unlocked chassis/modules & adaptive preset previews), "
-    "stockpile, resources, "
-    "state, peace, air, navy, "
-    "paradrop_targets, garrison, staff, health, autopilot (active Standing Orders & journal), "
-    "strategy_catalog (auditable strategy formulas).",
+    "Bounded read-only escape hatch (max 3 queries/call) for deep inspection. "
+    "Topics: country, events, selectable_focuses, research_available, advisors, "
+    "idea_catalog, decisions, armies, templates, war_readiness, combat, "
+    "front_topology, equipment_designer, intelligence, special_projects, "
+    "diplomatic_actions, stockpile, resources, state, peace, air, navy, "
+    "paradrop_targets, garrison, staff, health, autopilot, strategy_catalog.",
     dict(
         TAG_DEFAULT,
         queries={

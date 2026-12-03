@@ -333,24 +333,62 @@ def draw_front_line(g, og, front, section=None, frm=0, to=FULL, divisions=None,
             g.detach()
 
 
+def _read_orders_batch(p, optrs, *, include_fallback=False):
+    """P3.4: 批量读取 COrderInstance 固定块 [0x00..0x2A0)，不可用或禁用时回落逐字段读。"""
+    optrs = list(optrs or ())
+    if not optrs:
+        return []
+    blk_map = {}
+    try:
+        import fastmem as _fm
+        blks = _fm.read_batch(p, [(int(o), 0x2A0) for o in optrs])
+        if blks is not None and len(blks) == len(optrs):
+            for o, b in zip(optrs, blks):
+                if b is not None and len(b) == 0x2A0:
+                    blk_map[int(o)] = b
+    except Exception:
+        blk_map = {}
+
+    out = []
+    for o in optrs:
+        oi = int(o)
+        b = blk_map.get(oi)
+        if b is not None:
+            row = {
+                "ptr": hex(oi),
+                "id": int(struct.unpack_from("<i", b, 0x244)[0]),
+                "type": int(struct.unpack_from("<i", b, 0x30)[0]),
+                "root_front": list(struct.unpack_from("<ii", b, 0x258)),
+                "root_section": int(struct.unpack_from("<i", b, 0x260)[0]),
+                "from": int(struct.unpack_from("<q", b, 0x268)[0]),
+                "to": int(struct.unpack_from("<q", b, 0x270)[0]),
+                "assigned_divisions": int(struct.unpack_from("<i", b, 0x21C)[0]),
+            }
+            if include_fallback:
+                row["fallback"] = bool(b[0x298])
+        else:
+            row = {
+                "ptr": hex(oi),
+                "id": p.i32(oi + 0x244),
+                "type": p.i32(oi + 0x30),
+                "root_front": list(struct.unpack("<ii", p.read(oi + 0x258, 8))),
+                "root_section": p.i32(oi + 0x260),
+                "from": p.i64(oi + 0x268),
+                "to": p.i64(oi + 0x270),
+                # CPdxArray<CArmy*> at +0x210 (size at +0x21C) -- the count the
+                # tooltip's "no unit is assigned to this order" complains about.
+                "assigned_divisions": p.i32(oi + 0x210 + 0xC),
+            }
+            if include_fallback:
+                row["fallback"] = bool(p.u8(oi + 0x298))
+        out.append(row)
+    return out
+
+
 def orders(g, og):
     """The army's COrderInstance list as dicts."""
     p = g.p
-    out = []
-    for o in _ptrs(p, og, OG_ORDERS):
-        out.append({
-            "ptr": hex(o),
-            "id": p.i32(o + 0x244),
-            "type": p.i32(o + 0x30),
-            "root_front": list(struct.unpack("<ii", p.read(o + 0x258, 8))),
-            "root_section": p.i32(o + 0x260),
-            "from": p.i64(o + 0x268),
-            "to": p.i64(o + 0x270),
-            # CPdxArray<CArmy*> at +0x210 (size at +0x21C) -- the count the
-            # tooltip's "no unit is assigned to this order" complains about.
-            "assigned_divisions": p.i32(o + 0x210 + 0xC),
-        })
-    return out
+    return _read_orders_batch(p, _ptrs(p, og, OG_ORDERS), include_fallback=False)
 
 
 # --- the offensive child orders -------------------------------------------
@@ -3628,6 +3666,458 @@ def paradrop(g, orders_group, source_province, target_province,
 
 
 # ==============================================================================
+# P3.1 两栖登陆（naval_invasion）PE 1.19.5.0 原生双命令通道
+# ==============================================================================
+ORDER_TYPE_NAVAL_INVASION = _OW.ORDER_TYPE_NAVAL_INVASION
+VT_INVASION_SOURCE = _OW.INVASION_VT_SET_SOURCE
+SIZE_INVASION_SOURCE = _OW.INVASION_SIZE_SET_SOURCE
+CANEXEC_INVASION_SOURCE = _OW.INVASION_CANEXEC_SET_SOURCE
+EXEC_INVASION_SOURCE = _OW.INVASION_EXEC_SET_SOURCE
+
+VT_INVASION_ADD_TARGET = _OW.INVASION_VT_ADD_TARGET
+SIZE_INVASION_ADD_TARGET = _OW.INVASION_SIZE_ADD_TARGET
+CANEXEC_INVASION_ADD_TARGET = _OW.INVASION_CANEXEC_ADD_TARGET
+EXEC_INVASION_ADD_TARGET = _OW.INVASION_EXEC_ADD_TARGET
+
+VT_INVASION_REMOVE_TARGET = _OW.INVASION_VT_REMOVE_TARGET
+SIZE_INVASION_REMOVE_TARGET = _OW.INVASION_SIZE_REMOVE_TARGET
+CANEXEC_INVASION_REMOVE_TARGET = _OW.INVASION_CANEXEC_REMOVE_TARGET
+EXEC_INVASION_REMOVE_TARGET = _OW.INVASION_EXEC_REMOVE_TARGET
+
+
+def _is_coastal_land_province(pid, adj, ptype):
+    """0 注入判断省 ID 是否为邻接海域的沿海陆地省。"""
+    if ptype and ptype.get(int(pid)) != "land":
+        return False
+    if not adj:
+        return True
+    nbs = adj.get(int(pid)) or ()
+    return any(ptype.get(int(nb)) == "sea" for nb in nbs)
+
+
+def _build_invasion_source_cmd(g, og, src_prov, order_id=0, valid_divs=(), auto_assign=0):
+    """按 PE 1.19.5.0 静态反汇编实证布局构造 COrderSetInvasionSourceCommand (0x60 字节)。
+
+    字段映射（2026-12-03 反汇编 0x18DA970 / 0x18DAB10 实证）：
+      +0x28 u64  packed COrdersGroup handle
+      +0x30 i32  order_id (0=新建 type-3 登陆单，非 0=修改已有单)
+      +0x38 i32  source_province (起航港口省 ID)
+      +0x40 0x18 CPdxArray<u64 packed CArmy handle> (data/cap/size/alloc)
+      +0x58 u8   auto_assign_flag (0=显式使用 +0x40 师数组)
+    """
+    p = g.p
+    og_handle = p.u64(int(og) + OG_HANDLE)
+    if valid_divs:
+        a_hdr = _mkhandlearray(g, valid_divs)
+        arr_data, arr_cap, arr_sz, arr_alloc = struct.unpack("<QiiQ", p.read(a_hdr, 0x18))
+    else:
+        arr_data, arr_cap, arr_sz, arr_alloc = 0, 0, 0, p.base + G_DEFAULT_ALLOC
+    fields = [
+        (0x28, "<Q", og_handle),
+        (0x30, "<i", int(order_id)),
+        (0x38, "<i", int(src_prov)),
+        (0x40, "<Q", arr_data),
+        (0x48, "<i", arr_cap),
+        (0x4C, "<i", arr_sz),
+        (0x50, "<Q", arr_alloc),
+        (0x58, "<B", 1 if auto_assign else 0),
+    ]
+    return cmdwin.build_by_vt(g, VT_INVASION_SOURCE, SIZE_INVASION_SOURCE, fields)
+
+
+def _build_invasion_add_target_cmd(g, og, order_id, tgt_prov):
+    """按 PE 1.19.5.0 实证布局构造 CAddNavalInvasionTargetCommand (0x38 字节)。"""
+    p = g.p
+    og_handle = p.u64(int(og) + OG_HANDLE)
+    fields = [
+        (0x28, "<Q", og_handle),
+        (0x30, "<i", int(order_id)),
+        (0x34, "<i", int(tgt_prov)),
+    ]
+    return cmdwin.build_by_vt(g, VT_INVASION_ADD_TARGET, SIZE_INVASION_ADD_TARGET, fields)
+
+
+def _build_invasion_remove_target_cmd(g, og, order_id, tgt_prov):
+    """按 PE 1.19.5.0 实证布局构造 CRemoveNavalInvasionTargetCommand (0x38 字节)。"""
+    p = g.p
+    og_handle = p.u64(int(og) + OG_HANDLE)
+    fields = [
+        (0x28, "<Q", og_handle),
+        (0x30, "<i", int(order_id)),
+        (0x34, "<i", int(tgt_prov)),
+    ]
+    return cmdwin.build_by_vt(g, VT_INVASION_REMOVE_TARGET, SIZE_INVASION_REMOVE_TARGET, fields)
+
+
+def naval_invasion_targets(g, source_province=None, target_tag=None, tag=None, limit=80):
+    """纯只读 0 注入枚举己方沿海起航候选省与目标沿海登陆省。"""
+    import mapdata
+    co = g._c(tag)
+    my_tag = str(co.tag or "").upper()
+    want_tag = str(target_tag or "").strip().upper() or None
+    _, ptype = mapdata.load_definitions()
+    adj = mapdata.build_adjacency()
+    _, p2st = mapdata.load_state_provinces()
+    ctrl_raw = mapdata.province_controller_map(g)
+    ctrl_map = ctrl_raw[0] if isinstance(ctrl_raw, tuple) else (ctrl_raw or {})
+    cdata = mapdata.province_centroids() or {}
+
+    my_coastal = sorted(
+        int(pid) for pid, ct in ctrl_map.items()
+        if str(ct or "").upper() == my_tag and _is_coastal_land_province(pid, adj, ptype)
+    )
+    src_p = int(source_province) if source_province else (my_coastal[0] if my_coastal else 0)
+
+    sr_p2r = {}
+    try:
+        import front_topology as _ft
+        sr_p2r = (_ft.load_strategic_regions() or {}).get("prov_to_region") or {}
+    except Exception:
+        sr_p2r = {}
+
+    hits = []
+    for pid, ct in ctrl_map.items():
+        pid_i = int(pid)
+        if pid_i == src_p:
+            continue
+        ct_u = str(ct or "").upper()
+        if want_tag:
+            if ct_u != want_tag:
+                continue
+        elif ct_u == my_tag or not ct_u:
+            continue
+        if not _is_coastal_land_province(pid_i, adj, ptype):
+            continue
+        dkm = mapdata.province_distance_km(src_p, pid_i, cdata) if src_p > 0 else None
+        sea_nbs = sorted(int(nb) for nb in (adj.get(pid_i) or ()) if ptype.get(int(nb)) == "sea")
+        sea_regs = sorted({int(sr_p2r[s]) for s in sea_nbs if s in sr_p2r})
+        hits.append({
+            "province": pid_i,
+            "controller": ct_u,
+            "state": p2st.get(pid_i),
+            "distance_km": round(float(dkm), 1) if isinstance(dkm, (int, float)) else None,
+            "adjacent_sea_provinces": sea_nbs[:6],
+            "adjacent_sea_regions": sea_regs[:4],
+        })
+    hits.sort(key=lambda r: (r["distance_km"] if r["distance_km"] is not None else 999999.0, r["province"]))
+    cap = max(1, int(limit or 80))
+    return {
+        "ok": True,
+        "tag": my_tag,
+        "source_province": src_p or None,
+        "own_coastal_count": len(my_coastal),
+        "own_coastal_sample": my_coastal[:20],
+        "target_tag_filter": want_tag,
+        "count": min(len(hits), cap),
+        "total_candidates": len(hits),
+        "targets": hits[:cap],
+    }
+
+
+def remove_naval_invasion_target(g, orders_group, order_id, target_province,
+                                 wait=5.0, dry_run=False):
+    """从已有 type-3 两栖登陆单移除指定目标省（CRemoveNavalInvasionTargetCommand）。"""
+    p = g.p
+    og_ok, og_err, og_det = validate_orders_group_ptr(p, orders_group)
+    if not og_ok:
+        return False, og_err, {"blocked_by": "invalid_orders_group", **og_det}
+    og = int(orders_group, 16) if isinstance(orders_group, str) else int(orders_group)
+    oid = int(order_id or 0)
+    tgt_prov = int(target_province or 0)
+    if oid <= 0 or tgt_prov <= 0:
+        return False, "order_id 与 target_province 均须为正整数", {}
+    info = {
+        "orders_group": hex(og),
+        "order_id": oid,
+        "target_province": tgt_prov,
+        "dry_run": bool(dry_run),
+    }
+    if dry_run:
+        info["note"] = "dry_run=True：0 注入预检通过，未发送移除命令。"
+        return True, "", info
+
+    own = g._inj is None
+    if own:
+        g.attach()
+    try:
+        cmd = _build_invasion_remove_target_cmd(g, og, oid, tgt_prov)
+        can_ok = bool(g.call(p.base + CANEXEC_INVASION_REMOVE_TARGET, (cmd, 0),
+                             absolute=True, force=True) & 0xFF)
+        info["cmd"] = hex(cmd)
+        info["can_execute"] = can_ok
+        if not can_ok:
+            return False, "CRemoveNavalInvasionTargetCommand::CanExecute refused", info
+        cmdwin.attach_fake_vtable(g, cmd, VT_INVASION_REMOVE_TARGET)
+        posted = cmdwin.post_drained(g, cmd, seconds=min(2.5, float(wait or 5.0)))
+        info["posted"] = posted
+        return bool(posted.get("posted")), ("" if posted.get("posted") else "Post refused"), info
+    finally:
+        if own:
+            g.detach()
+
+
+def naval_invasion(g, orders_group, source_province, target_province,
+                   divisions=None, order_id=0, confirm=False, wait=8.0,
+                   dry_run=False, replace_existing=False, allow_duplicate=False,
+                   verify_can_execute=False):
+    """PE 1.19.5.0 原生两栖登陆双命令通道（COrderSetInvasionSourceCommand + CAddNavalInvasionTargetCommand）。
+
+    全部前置护栏均为 100% 纯只读、0 注入、0 时钟推进：
+      1. 校验 `orders_group` 与 `divisions` 指针有效性；
+      2. 校验 `source_province` 与 `target_province` 为不同且邻接海域的沿海陆地省；
+      3. 检查同集团军重复两栖登陆目标冲突（`type == 3`，默认拦截，支持 `replace_existing` / `allow_duplicate`）；
+      4. `dry_run=True` 默认保持 100% 0 注入返回完整预检与参数摘要（仅在 `verify_can_execute=True` 时探针 CanExecute）；
+      5. Step 1 `COrderSetInvasionSourceCommand` -> Step 2 `CAddNavalInvasionTargetCommand`，
+         全走 `fake_vtable` + `CanExecute` + `post_drained` + 回读 `orders(g, og)` 确认 `type == 3` 落地。
+    """
+    p = g.p
+    og_ok, og_err, og_det = validate_orders_group_ptr(p, orders_group)
+    if not og_ok:
+        return False, og_err, {"blocked_by": "invalid_orders_group", **og_det}
+    og = int(orders_group, 16) if isinstance(orders_group, str) else int(orders_group)
+
+    try:
+        src_prov = int(source_province)
+        tgt_prov = int(target_province)
+        oid_req = int(order_id or 0)
+    except Exception:
+        return False, "source_province / target_province / order_id 必须为整数", {}
+    if src_prov <= 0 or tgt_prov <= 0:
+        return False, "source_province 与 target_province 必须为正整数", {}
+    if src_prov == tgt_prov:
+        return False, "source_province 与 target_province 不能相同 (%d)" % src_prov, {
+            "blocked_by": "same_province",
+        }
+
+    # 0 注入校验师指针
+    explicit_divisions = divisions is not None
+    raw_divs = divisions if explicit_divisions else divisions_of(g, og)
+    valid_divs, rejected = validate_division_ptrs(p, raw_divs)
+    if not valid_divs:
+        return False, _format_no_valid_divisions(rejected, "naval_invasion"), {
+            "blocked_by": "no_valid_divisions",
+            "orders_group": hex(og),
+            "rejected": rejected[:10],
+        }
+
+    # 0 注入校验起航省与登陆目标省均为沿海陆地省
+    src_coastal_ok = True
+    tgt_coastal_ok = True
+    dist_km = None
+    try:
+        import mapdata
+        _, ptype = mapdata.load_definitions()
+        adj = mapdata.build_adjacency()
+        if ptype:
+            if ptype.get(src_prov) != "land" or not _is_coastal_land_province(src_prov, adj, ptype):
+                src_coastal_ok = False
+            if ptype.get(tgt_prov) != "land" or not _is_coastal_land_province(tgt_prov, adj, ptype):
+                tgt_coastal_ok = False
+        dist_km = mapdata.province_distance_km(src_prov, tgt_prov)
+    except Exception:
+        pass
+
+    if not src_coastal_ok:
+        return False, (
+            "起航省 %d 不是邻接海域的沿海港口省，无法发起两栖登陆；命令未提交。" % src_prov
+        ), {
+            "blocked_by": "non_coastal_source",
+            "orders_group": hex(og),
+            "source_province": src_prov,
+        }
+    if not tgt_coastal_ok:
+        return False, (
+            "目标省 %d 不是邻接海域的沿海陆地省，无法作为两栖登陆滩头；命令未提交。" % tgt_prov
+        ), {
+            "blocked_by": "non_coastal_target",
+            "orders_group": hex(og),
+            "target_province": tgt_prov,
+        }
+
+    # 0 注入校验重复登陆单
+    dup_orders = []
+    if oid_req == 0 and not allow_duplicate:
+        try:
+            for o in (orders(g, og) or ()):
+                if o.get("type") != ORDER_TYPE_NAVAL_INVASION:
+                    continue
+                optr_ex = int(o["ptr"], 16) if isinstance(o.get("ptr"), str) else int(o.get("ptr") or 0)
+                if not optr_ex:
+                    continue
+                ex_tgts = _paradrop_order_targets(p, optr_ex)
+                if tgt_prov in ex_tgts:
+                    dup_orders.append({
+                        "order_id": int(o["id"]),
+                        "source_province": int(p.i32(optr_ex + 0xB8)),
+                        "targets": ex_tgts,
+                        "assigned": o.get("assigned_divisions"),
+                    })
+        except Exception:
+            dup_orders = []
+        if dup_orders and not replace_existing:
+            return False, (
+                "集团军 %s 已存在指向目标省 %d 的两栖登陆单（order_id=%s）；"
+                "如需更新请传 order_id=%d，如需替换请传 replace_existing=True，或传 allow_duplicate=True。"
+                % (hex(og), tgt_prov, [x["order_id"] for x in dup_orders], dup_orders[0]["order_id"])
+            ), {
+                "blocked_by": "duplicate_invasion_target",
+                "orders_group": hex(og),
+                "existing_orders": dup_orders,
+            }
+
+    info = {
+        "orders_group": hex(og),
+        "order_type": ORDER_TYPE_NAVAL_INVASION,
+        "source_province": src_prov,
+        "target_province": tgt_prov,
+        "divisions_passed": len(valid_divs),
+        "divisions_to_assign": len(valid_divs),
+        "divisions_source": "explicit" if explicit_divisions else "army_all_divisions",
+        "division_ptrs_to_assign": [hex(int(d)) for d in valid_divs],
+        "distance_km": round(float(dist_km), 1) if isinstance(dist_km, (int, float)) else None,
+        "dry_run": bool(dry_run),
+        "confirm": bool(confirm),
+    }
+
+    if dry_run and not verify_can_execute:
+        info["note"] = (
+            "dry_run=True（0 注入模式）：已通过全部纯只读预检（集团军有效、%d 师有效、"
+            "起航省 %d 与目标省 %d 均为沿海陆地省、无重复冲突）。"
+            % (len(valid_divs), src_prov, tgt_prov)
+        )
+        return True, "", info
+
+    own = g._inj is None
+    if own:
+        g.attach()
+    try:
+        if dup_orders and replace_existing and not dry_run:
+            replaced = []
+            for drow in dup_orders:
+                dr = delete_order(g, og, drow["order_id"])
+                replaced.append({"order_id": drow["order_id"], "deleted": bool(dr.get("ok")), "detail": dr})
+            info["replaced_orders"] = replaced
+
+        # ---- Step 1: COrderSetInvasionSourceCommand ----
+        cmd_src = _build_invasion_source_cmd(g, og, src_prov, order_id=oid_req, valid_divs=valid_divs)
+        can_src = bool(g.call(p.base + CANEXEC_INVASION_SOURCE, (cmd_src, 0),
+                              absolute=True, force=True) & 0xFF)
+        info["source_cmd"] = hex(cmd_src)
+        info["source_can_execute"] = can_src
+        if not can_src:
+            return False, (
+                "COrderSetInvasionSourceCommand::CanExecute refused "
+                "(order_id=%d, source=%d; 检查该港口是否有海军基地、是否已研发两栖登陆科技及未超登陆师上限)"
+                % (oid_req, src_prov)
+            ), info
+
+        if dry_run:
+            if oid_req > 0:
+                cmd_tgt = _build_invasion_add_target_cmd(g, og, oid_req, tgt_prov)
+                can_tgt = bool(g.call(p.base + CANEXEC_INVASION_ADD_TARGET, (cmd_tgt, 0),
+                                      absolute=True, force=True) & 0xFF)
+                info["target_cmd"] = hex(cmd_tgt)
+                info["target_can_execute"] = can_tgt
+                return bool(can_tgt), ("" if can_tgt else "CAddNavalInvasionTargetCommand::CanExecute refused"), info
+            info["note"] = "dry_run=True：已通过 0 注入预检及源命令 CanExecute 校验。"
+            return True, "", info
+
+        before_ids = {o["id"] for o in (orders(g, og) or [])}
+
+        def _src_order_ready():
+            try:
+                cur_orders = orders(g, og) or []
+                if oid_req == 0:
+                    return any(o["id"] not in before_ids and o.get("type") == ORDER_TYPE_NAVAL_INVASION for o in cur_orders)
+                for o in cur_orders:
+                    if o["id"] == oid_req and o.get("type") == ORDER_TYPE_NAVAL_INVASION:
+                        op_c = int(o["ptr"], 16) if isinstance(o["ptr"], str) else int(o["ptr"])
+                        return int(p.i32(op_c + 0xB8)) == src_prov
+            except Exception:
+                pass
+            return False
+
+        cmdwin.attach_fake_vtable(g, cmd_src, VT_INVASION_SOURCE)
+        try:
+            posted_src = cmdwin.post_drained(
+                g, cmd_src, seconds=min(2.5, float(wait or 8.0)), done_fn=_src_order_ready
+            )
+        except TypeError:
+            posted_src = cmdwin.post_drained(g, cmd_src, seconds=min(2.5, float(wait or 8.0)))
+        info["source_posted"] = posted_src
+
+        oid = oid_req
+        optr = 0
+        deadline = time.time() + min(5.0, float(wait or 8.0))
+        while time.time() < deadline:
+            cur_orders = orders(g, og) or []
+            if oid_req == 0:
+                fresh = [o for o in cur_orders if o["id"] not in before_ids and o.get("type") == ORDER_TYPE_NAVAL_INVASION]
+                if fresh:
+                    oid = int(fresh[-1]["id"])
+                    optr = int(fresh[-1]["ptr"], 16) if isinstance(fresh[-1]["ptr"], str) else int(fresh[-1]["ptr"])
+                    break
+            else:
+                hit = [o for o in cur_orders if o["id"] == oid_req and o.get("type") == ORDER_TYPE_NAVAL_INVASION]
+                if hit:
+                    optr = int(hit[0]["ptr"], 16) if isinstance(hit[0]["ptr"], str) else int(hit[0]["ptr"])
+                    break
+            time.sleep(0.05)
+
+        info["order_id"] = oid
+        info["order_ptr"] = hex(optr) if optr else None
+        if not oid or not optr:
+            return False, "COrderSetInvasionSourceCommand 已入队但未出现 type-3 两栖登陆订单", info
+
+        # ---- Step 2: CAddNavalInvasionTargetCommand ----
+        cmd_tgt = _build_invasion_add_target_cmd(g, og, oid, tgt_prov)
+        can_tgt = bool(g.call(p.base + CANEXEC_INVASION_ADD_TARGET, (cmd_tgt, 0),
+                              absolute=True, force=True) & 0xFF)
+        info["target_cmd"] = hex(cmd_tgt)
+        info["target_can_execute"] = can_tgt
+        if not can_tgt:
+            if oid_req == 0:
+                try:
+                    info["rollback_delete"] = delete_order(g, og, oid)
+                except Exception as _re:
+                    info["rollback_delete_error"] = repr(_re)
+            return False, (
+                "CAddNavalInvasionTargetCommand::CanExecute refused "
+                "(order_id=%d, source=%d -> target=%d; 检查航线是否被敌方封闭海峡阻断或超出登陆规划限制)"
+                % (oid, src_prov, tgt_prov)
+            ), info
+
+        def _tgt_written():
+            return tgt_prov in _paradrop_order_targets(p, optr)
+
+        cmdwin.attach_fake_vtable(g, cmd_tgt, VT_INVASION_ADD_TARGET)
+        try:
+            posted_tgt = cmdwin.post_drained(
+                g, cmd_tgt, seconds=min(2.5, float(wait or 8.0)), done_fn=_tgt_written
+            )
+        except TypeError:
+            posted_tgt = cmdwin.post_drained(g, cmd_tgt, seconds=min(2.5, float(wait or 8.0)))
+        info["target_posted"] = posted_tgt
+
+        tgt_provs_after = _paradrop_order_targets(p, optr)
+        info["target_provinces_after"] = tgt_provs_after
+        info["assigned_divisions"] = assigned_of(g, og, oid)
+
+        if confirm:
+            try:
+                info["executing_set"] = bool(set_order_executing(g, optr, True))
+                info["executing_after"] = int(p.u8(optr + OI_EXECUTING))
+            except Exception as _ce:
+                info["executing_error"] = repr(_ce)
+
+        ok_final = bool(posted_tgt.get("posted")) and (tgt_prov in tgt_provs_after or not tgt_provs_after)
+        return ok_final, ("" if ok_final else "invasion target command posted but target province not verified"), info
+    finally:
+        if own:
+            g.detach()
+
+
+# ==============================================================================
 # 从 calling/armyops.py 纯搬运的共享只读查询与将领技能接口（阶段 1 Move-Only）
 # ==============================================================================
 AL_ATTACK = _OW.LEADER_AL_ATTACK
@@ -3687,23 +4177,10 @@ def leader_skills(g, army_leader):
 
 
 def orders_of(g, orders_group):
-    """读取集团军当前挂载的 COrderInstance 列表（简版字段）。"""
+    """读取集团军当前挂载的 COrderInstance 列表（简版字段，支持 P3.4 fastmem 批读）。"""
     from game import _arr
     p = g.p
-    out = []
-    for o in _arr(p, orders_group, OG_ORDERS):
-        out.append({
-            "ptr": hex(o),
-            "id": p.i32(o + 0x244),
-            "type": p.i32(o + 0x30),          # 1=进攻线 2=前线 3=登陆 4=空降
-            "assigned_divisions": p.i32(o + 0x21C),
-            "root_front": [p.i32(o + 0x258), p.i32(o + 0x25C)],
-            "root_section": p.i32(o + 0x260),
-            "from": p.i64(o + 0x268),
-            "to": p.i64(o + 0x270),
-            "fallback": bool(p.u8(o + 0x298)),
-        })
-    return out
+    return _read_orders_batch(p, _arr(p, orders_group, OG_ORDERS), include_fallback=True)
 
 
 def group_divisions(g, orders_group, tag=None):

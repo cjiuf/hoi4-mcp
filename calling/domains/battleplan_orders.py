@@ -181,7 +181,6 @@ class BattleplanOrdersMixin:
         Use mode="none" to leave divisions unassigned for manual placement later.
         """
         import armyops
-        p = self.p
         self._assign_note = None
         if mode == "none":
             return {"ok": True, "note": "divisions left unassigned"}
@@ -1274,3 +1273,82 @@ class BattleplanOrdersMixin:
         """纯只读查询当前空降突袭状态机状态与实时就绪度。"""
         import paradrop_sm as _psm
         return _psm.paradrop_assault_status(self, tag=tag)
+
+    # ------------------------------------------------------- P3.1 两栖登陆与海狮联合突击状态机
+    def naval_invasion_targets(self, source_province=None, target_tag=None, tag=None, limit=80):
+        """纯只读 0 注入枚举己方沿海港口与目标沿海登陆滩头省。"""
+        import armyops
+        return armyops.naval_invasion_targets(
+            self, source_province=source_province, target_tag=target_tag, tag=tag, limit=limit
+        )
+
+    def naval_invasion(self, orders_group, source_province, target_province,
+                       divisions=None, order_id=0, confirm=False, wait=8.0,
+                       dry_run=False, replace_existing=False, allow_duplicate=False,
+                       verify_can_execute=False, tag=None):
+        """创建/更新并可选激活两栖登陆订单（type-3，PE 1.19.5.0 双命令原生实现）。"""
+        if isinstance(orders_group, str) and hasattr(self, "_resolve_orders_group"):
+            og_i, og_err, og_cands = self._resolve_orders_group(orders_group, tag=tag)
+            if not og_i:
+                out_e = {"ok": False, "blocked_by": "invalid_orders_group", "error": og_err}
+                if og_cands:
+                    out_e["available_order_groups"] = og_cands[:20]
+                return out_e
+            orders_group = og_i
+        import armyops
+        res = armyops.naval_invasion(
+            self, orders_group, source_province, target_province,
+            divisions=divisions, order_id=order_id, confirm=confirm,
+            wait=wait, dry_run=dry_run,
+            replace_existing=replace_existing, allow_duplicate=allow_duplicate,
+            verify_can_execute=verify_can_execute,
+        )
+        if isinstance(res, tuple):
+            if len(res) == 3:
+                ok, err, info = res
+                out = dict(info or {})
+                out["ok"] = bool(ok)
+                out["error"] = err or ""
+                return out
+            ok, err = res
+            return {"ok": bool(ok), "error": err or ""}
+        return res
+
+    def arm_coastal_assault(self, naval_orders_group, naval_source_province,
+                            naval_target_province, target_enemy,
+                            naval_order_id=0,
+                            sea_regions=None, min_naval_supremacy=0.50,
+                            paradrop_orders_group=None, paradrop_source_province=None,
+                            paradrop_target_province=None, air_region=None,
+                            min_air_superiority=0.70, min_transport_planes=50,
+                            tag=None, dry_run=False):
+        """授权筹备海狮联合突击（两栖登陆 + 可选空降协同），就绪同帧并发触发并强制停表。"""
+        import paradrop_sm as _psm
+        return _psm.arm_coastal_assault(
+            self,
+            naval_orders_group=naval_orders_group,
+            naval_source_province=naval_source_province,
+            naval_target_province=naval_target_province,
+            target_enemy=target_enemy,
+            naval_order_id=naval_order_id,
+            sea_regions=sea_regions,
+            min_naval_supremacy=min_naval_supremacy,
+            paradrop_orders_group=paradrop_orders_group,
+            paradrop_source_province=paradrop_source_province,
+            paradrop_target_province=paradrop_target_province,
+            air_region=air_region,
+            min_air_superiority=min_air_superiority,
+            min_transport_planes=min_transport_planes,
+            tag=tag,
+            dry_run=dry_run,
+        )
+
+    def disarm_coastal_assault(self, reason="manual_disarm", tag=None):
+        """取消当前待命的海狮联合突击状态机任务。"""
+        import paradrop_sm as _psm
+        return _psm.disarm_coastal_assault(self, tag=tag, reason=reason)
+
+    def coastal_assault_status(self, tag=None):
+        """纯只读查询海狮联合突击状态机当前状态与实时就绪度。"""
+        import paradrop_sm as _psm
+        return _psm.coastal_assault_status(self, tag=tag)

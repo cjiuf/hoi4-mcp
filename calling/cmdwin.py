@@ -52,7 +52,6 @@ Verified live 2026-11-14: building + posting a SetNationalFocus command changed
 """
 from __future__ import annotations
 import struct
-import sys
 
 import offsets as O
 import offsets_win as _OW
@@ -753,6 +752,272 @@ def justify_wargoal(game, to_id, wargoal_type_ptr=0, from_id=None, force=True,
     drained = post_drained(game, objs["cmd"], seconds=seconds)
     return {"ok": bool(drained["posted"]), "posted": drained["posted"],
             "drained": drained.get("drained"), **objs}
+
+
+# --- P3.3 通用多态外交动作外壳（19 个 CDiplomaticAction 子类，PE 1.19.5.0 实证）---
+# 全部 19 个子类均复用与 CGenerateWarGoalAction 完全一致的单参 default_ctor +
+# CDiplomaticActionCommand (0x2A073C8, size 0x30) + CanExecute (0x11C2420) 壳子。
+DIPLO_ACTION_SPECS = {
+    "improve_relation": {
+        "class": "CImproveRelationAction",
+        "vt": _OW.DIPLO_ACT_IMPROVE_RELATION_VT,
+        "ctor": _OW.DIPLO_ACT_IMPROVE_RELATION_CTOR,
+        "size": _OW.DIPLO_ACT_IMPROVE_RELATION_SIZE,
+        "desc": "改善双边关系",
+    },
+    "non_aggression_pact": {
+        "class": "CNonAggressionPactAction",
+        "vt": _OW.DIPLO_ACT_NON_AGGRESSION_VT,
+        "ctor": _OW.DIPLO_ACT_NON_AGGRESSION_CTOR,
+        "size": _OW.DIPLO_ACT_NON_AGGRESSION_SIZE,
+        "desc": "签订互不侵犯条约",
+    },
+    "military_access": {
+        "class": "CMilitaryAccessAction",
+        "vt": _OW.DIPLO_ACT_MIL_ACCESS_VT,
+        "ctor": _OW.DIPLO_ACT_MIL_ACCESS_CTOR,
+        "size": _OW.DIPLO_ACT_MIL_ACCESS_SIZE,
+        "desc": "请求军事通行权",
+    },
+    "offer_military_access": {
+        "class": "COfferMilitaryAccessAction",
+        "vt": _OW.DIPLO_ACT_OFFER_MIL_ACCESS_VT,
+        "ctor": _OW.DIPLO_ACT_OFFER_MIL_ACCESS_CTOR,
+        "size": _OW.DIPLO_ACT_OFFER_MIL_ACCESS_SIZE,
+        "desc": "授予军事通行权",
+    },
+    "guarantee": {
+        "class": "CGuaranteeAction",
+        "vt": _OW.DIPLO_ACT_GUARANTEE_VT,
+        "ctor": _OW.DIPLO_ACT_GUARANTEE_CTOR,
+        "size": _OW.DIPLO_ACT_GUARANTEE_SIZE,
+        "desc": "保障独立",
+    },
+    "docking_rights": {
+        "class": "CDockingRightsAction",
+        "vt": _OW.DIPLO_ACT_DOCKING_RIGHTS_VT,
+        "ctor": _OW.DIPLO_ACT_DOCKING_RIGHTS_CTOR,
+        "size": _OW.DIPLO_ACT_DOCKING_RIGHTS_SIZE,
+        "desc": "请求海军停靠权",
+    },
+    "offer_docking_rights": {
+        "class": "COfferDockingRightsAction",
+        "vt": _OW.DIPLO_ACT_OFFER_DOCKING_RIGHTS_VT,
+        "ctor": _OW.DIPLO_ACT_OFFER_DOCKING_RIGHTS_CTOR,
+        "size": _OW.DIPLO_ACT_OFFER_DOCKING_RIGHTS_SIZE,
+        "desc": "授予海军停靠权",
+    },
+    "air_base_access": {
+        "class": "CAirBaseAccessAction",
+        "vt": _OW.DIPLO_ACT_AIR_BASE_ACCESS_VT,
+        "ctor": _OW.DIPLO_ACT_AIR_BASE_ACCESS_CTOR,
+        "size": _OW.DIPLO_ACT_AIR_BASE_ACCESS_SIZE,
+        "desc": "请求空军基地使用权",
+    },
+    "offer_air_base_access": {
+        "class": "COfferAirBaseAccessAction",
+        "vt": _OW.DIPLO_ACT_OFFER_AIR_BASE_ACCESS_VT,
+        "ctor": _OW.DIPLO_ACT_OFFER_AIR_BASE_ACCESS_CTOR,
+        "size": _OW.DIPLO_ACT_OFFER_AIR_BASE_ACCESS_SIZE,
+        "desc": "授予空军基地使用权",
+    },
+    "call_ally": {
+        "class": "CCallAllyAction",
+        "vt": _OW.DIPLO_ACT_CALL_ALLY_VT,
+        "ctor": _OW.DIPLO_ACT_CALL_ALLY_CTOR,
+        "size": _OW.DIPLO_ACT_CALL_ALLY_SIZE,
+        "desc": "呼叫盟友参战",
+    },
+    "join_ally": {
+        "class": "CJoinAllyAction",
+        "vt": _OW.DIPLO_ACT_JOIN_ALLY_VT,
+        "ctor": _OW.DIPLO_ACT_JOIN_ALLY_CTOR,
+        "size": _OW.DIPLO_ACT_JOIN_ALLY_SIZE,
+        "desc": "主动加入盟友战争",
+    },
+    "embargo": {
+        "class": "CEmbargoAction",
+        "vt": _OW.DIPLO_ACT_EMBARGO_VT,
+        "ctor": _OW.DIPLO_ACT_EMBARGO_CTOR,
+        "size": _OW.DIPLO_ACT_EMBARGO_SIZE,
+        "desc": "实施贸易禁运",
+    },
+    "send_attache": {
+        "class": "CSendAttacheAction",
+        "vt": _OW.DIPLO_ACT_SEND_ATTACHE_VT,
+        "ctor": _OW.DIPLO_ACT_SEND_ATTACHE_CTOR,
+        "size": _OW.DIPLO_ACT_SEND_ATTACHE_SIZE,
+        "desc": "派遣军事顾问/武官",
+    },
+    "recall_volunteers": {
+        "class": "CRecallVolunteerAction",
+        "vt": _OW.DIPLO_ACT_RECALL_VOLUNTEERS_VT,
+        "ctor": _OW.DIPLO_ACT_RECALL_VOLUNTEERS_CTOR,
+        "size": _OW.DIPLO_ACT_RECALL_VOLUNTEERS_SIZE,
+        "desc": "召回志愿军",
+    },
+    "boost_party_popularity": {
+        "class": "CBoostPartyPopularityAction",
+        "vt": _OW.DIPLO_ACT_BOOST_POPULARITY_VT,
+        "ctor": _OW.DIPLO_ACT_BOOST_POPULARITY_CTOR,
+        "size": _OW.DIPLO_ACT_BOOST_POPULARITY_SIZE,
+        "desc": "意识形态宣传/提升政党支持率",
+    },
+    "increase_autonomy": {
+        "class": "CIncreaseAutonomyAction",
+        "vt": _OW.DIPLO_ACT_INCREASE_AUTONOMY_VT,
+        "ctor": _OW.DIPLO_ACT_INCREASE_AUTONOMY_CTOR,
+        "size": _OW.DIPLO_ACT_INCREASE_AUTONOMY_SIZE,
+        "desc": "提高自治度",
+    },
+    "reduce_autonomy": {
+        "class": "CReduceAutonomyAction",
+        "vt": _OW.DIPLO_ACT_REDUCE_AUTONOMY_VT,
+        "ctor": _OW.DIPLO_ACT_REDUCE_AUTONOMY_CTOR,
+        "size": _OW.DIPLO_ACT_REDUCE_AUTONOMY_SIZE,
+        "desc": "降低傀儡自治度/吞并附庸",
+    },
+    "request_puppet_forces": {
+        "class": "CRequestPuppetForcesAction",
+        "vt": _OW.DIPLO_ACT_REQUEST_PUPPET_FORCES_VT,
+        "ctor": _OW.DIPLO_ACT_REQUEST_PUPPET_FORCES_CTOR,
+        "size": _OW.DIPLO_ACT_REQUEST_PUPPET_FORCES_SIZE,
+        "desc": "征调傀儡国部队",
+    },
+    "return_expeditionary_forces": {
+        "class": "CReturnAllExpeditionaryForcesAction",
+        "vt": _OW.DIPLO_ACT_RETURN_EXPEDITIONARY_VT,
+        "ctor": _OW.DIPLO_ACT_RETURN_EXPEDITIONARY_CTOR,
+        "size": _OW.DIPLO_ACT_RETURN_EXPEDITIONARY_SIZE,
+        "desc": "归还全部远征军",
+    },
+}
+
+
+def diplomatic_actions_catalog():
+    """纯只读列出全部支持的 19 项通用多态外交动作规格（0 注入）。"""
+    return {
+        k: {
+            "class": v["class"],
+            "desc": v["desc"],
+            "vt_rva": hex(v["vt"]),
+            "ctor_rva": hex(v["ctor"]),
+            "size": v["size"],
+        }
+        for k, v in sorted(DIPLO_ACTION_SPECS.items())
+    }
+
+
+def make_diplomatic_action(game, action_key, to_id, from_id=None, force=True):
+    """按通用多态外交壳子构造指定 CDiplomaticAction 子类 + CDiplomaticActionCommand（不投递）。"""
+    key = str(action_key or "").strip().lower()
+    spec = DIPLO_ACTION_SPECS.get(key)
+    if spec is None:
+        raise ValueError("unknown diplomatic action %r (supported: %s)" % (
+            action_key, ", ".join(sorted(DIPLO_ACTION_SPECS))
+        ))
+    p = game.p
+    if from_id is None:
+        from_id = player_tag_id(game)
+    if not from_id:
+        raise RuntimeError("not in a game yet (player tag is 0)")
+    size = int(spec["size"])
+    act = alloc(game, size)
+    p.write(act, b"\0" * size)
+    game.call(p.base + int(spec["ctor"]), (act,), absolute=True, force=True)
+    p.write(act + 0x14, struct.pack("<iiii", int(from_id), int(from_id),
+                                     int(to_id), int(to_id)))
+    if force:
+        p.write(act + DECLARE_WAR_FLAG_OFF, b"\x01")
+    fake_vtable(game, int(spec["vt"]), size=0x1D8)
+    attach_fake_vtable(game, act, int(spec["vt"]))
+
+    cmd = alloc(game, 0x30)
+    blob = bytearray(0x30)
+    struct.pack_into("<Q", blob, 0x00, p.base + VT_DIPLO_CMD)
+    for off, fmt, val in BASE_INIT:
+        struct.pack_into(fmt, blob, off, val)
+    struct.pack_into("<i", blob, 0x24, int(from_id))
+    struct.pack_into("<Q", blob, 0x28, int(act))
+    p.write(cmd, bytes(blob))
+    attach_fake_vtable(game, cmd, VT_DIPLO_CMD)
+    return {
+        "action": key,
+        "class": spec["class"],
+        "act": act,
+        "cmd": cmd,
+        "from": int(from_id),
+        "to": int(to_id),
+    }
+
+
+def send_diplomatic_action(game, action_key, to_id, from_id=None, *,
+                           dry_run=False, force=True, seconds=2.0,
+                           verify_can_execute=False):
+    """校验并投递通用多态外交动作（dry_run=True 默认 0 注入预检）。"""
+    key = str(action_key or "").strip().lower()
+    spec = DIPLO_ACTION_SPECS.get(key)
+    if spec is None:
+        return {
+            "ok": False,
+            "blocked_by": "unknown_diplomatic_action",
+            "error": "未知外交动作 %r" % (action_key,),
+            "supported_actions": sorted(DIPLO_ACTION_SPECS),
+        }
+    if from_id is None:
+        from_id = player_tag_id(game)
+    if not from_id or not to_id or int(from_id) == int(to_id):
+        return {
+            "ok": False,
+            "blocked_by": "invalid_country_pair",
+            "error": "无效的源/目标国家 tag_id: from=%r to=%r" % (from_id, to_id),
+        }
+    if dry_run and not verify_can_execute:
+        return {
+            "ok": True,
+            "action": key,
+            "class": spec["class"],
+            "desc": spec["desc"],
+            "from": int(from_id),
+            "to": int(to_id),
+            "dry_run": True,
+            "note": "dry_run=True（0 注入）：参数与多态动作规格预检通过。",
+        }
+    own = game._inj is None
+    if own:
+        game.attach()
+    try:
+        objs = make_diplomatic_action(game, key, to_id, from_id=from_id, force=force)
+        can_ok = bool(can_exec(game, objs["cmd"], FN_DIPLO_VALIDATE))
+        out = {
+            "action": key,
+            "class": spec["class"],
+            "desc": spec["desc"],
+            "act": hex(objs["act"]),
+            "cmd": hex(objs["cmd"]),
+            "from": objs["from"],
+            "to": objs["to"],
+            "can_execute": can_ok,
+            "dry_run": bool(dry_run),
+        }
+        if dry_run:
+            out["ok"] = can_ok
+            out["error"] = "" if can_ok else "CDiplomaticActionCommand::CanExecute refused"
+            return out
+        if not can_ok:
+            out["ok"] = False
+            out["error"] = "CDiplomaticActionCommand::CanExecute refused (%s)" % spec["class"]
+            return out
+        drained = post_drained(game, objs["cmd"], seconds=seconds)
+        out["posted"] = drained.get("posted")
+        out["drained"] = drained.get("drained")
+        out["ok"] = bool(drained.get("posted"))
+        if not out["ok"]:
+            out["error"] = "Post refused diplomatic action %s" % key
+        return out
+    finally:
+        if own:
+            game.detach()
 
 
 def build_by_vt(game, vt_rva, size, fields=()):

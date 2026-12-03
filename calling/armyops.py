@@ -60,6 +60,8 @@ __all__ = [
     "set_army_leader",
     "fallback_line",
     "naval_invasion",
+    "naval_invasion_targets",
+    "remove_naval_invasion_target",
     "paradrop",
     "paradrop_targets",
 ]
@@ -133,9 +135,30 @@ def fallback_line(g, orders_group, provinces, divisions=None):
     return False, "fallback_line 仅原 Linux ELF 路径支持，Windows PE 尚未实现原生通道"
 
 
-def naval_invasion(g, orders_group, order_id, source_province, target_province,
-                   divisions=None):
-    return False, "naval_invasion 仅原 Linux ELF 路径支持，Windows PE 尚未实现原生通道"
+def naval_invasion(g, orders_group, source_province, target_province,
+                   divisions=None, order_id=0, confirm=False, wait=8.0,
+                   dry_run=False, replace_existing=False, allow_duplicate=False,
+                   verify_can_execute=False):
+    return _aw.naval_invasion(
+        g, orders_group, source_province, target_province,
+        divisions=divisions, order_id=order_id, confirm=confirm,
+        wait=wait, dry_run=dry_run,
+        replace_existing=replace_existing, allow_duplicate=allow_duplicate,
+        verify_can_execute=verify_can_execute,
+    )
+
+
+def naval_invasion_targets(g, source_province=None, target_tag=None, tag=None, limit=80):
+    return _aw.naval_invasion_targets(
+        g, source_province=source_province, target_tag=target_tag, tag=tag, limit=limit
+    )
+
+
+def remove_naval_invasion_target(g, orders_group, order_id, target_province,
+                                 wait=5.0, dry_run=False):
+    return _aw.remove_naval_invasion_target(
+        g, orders_group, order_id, target_province, wait=wait, dry_run=dry_run
+    )
 
 
 def paradrop(g, orders_group, source_province, target_province,

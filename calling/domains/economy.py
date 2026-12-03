@@ -151,50 +151,179 @@ class EconomyMixin:
             _rva = getattr(O, _attr, None)
             if _rva:
                 _vt_names[p.base + _rva] = _nm
-        for i, l in enumerate(_arr(p, ps, PS_LINES)):
-            v = p.u64(l + ML_VARIANT)
-            eid = p.i32(v + EV_TYPE_ID) if v else None
-            # P2 收口：透出自定义变体名（ML_VARIANT + VARIANT_NAME）与句柄，避免同底盘多变体盲视
-            vname = None
-            vhandle = None
-            if v:
-                try:
-                    raw_vn = item_name(p, v + O.VARIANT_NAME)
-                    if raw_vn:
-                        vname = raw_vn
-                except Exception:
+        line_ptrs = list(_arr(p, ps, PS_LINES))
+        # P3.4: 批量读取所有产线固定块 [0x00..0x100)、关联 CEquipmentVariant 头部 [0x00..0x48)
+        # 与军工产线实时效率数组，不可用或禁加速（HOI4_NO_FASTMEM=1）时自动无缝回落纯 Python 路径。
+        line_blk_map = {}
+        var_blk_map = {}
+        var_heap_str = {}
+        eff_raw_map = {}
+        if line_ptrs:
+            try:
+                import fastmem as _fm
+                l_blks = _fm.read_batch(p, [(l, 0x100) for l in line_ptrs])
+                if l_blks is not None and len(l_blks) == len(line_ptrs):
+                    var_ptrs = []
+                    eff_reqs = []
+                    eff_owners = []
+                    for l, lb in zip(line_ptrs, l_blks):
+                        if lb is not None and len(lb) == 0x100:
+                            line_blk_map[l] = lb
+                            vp = struct.unpack_from("<Q", lb, ML_VARIANT)[0]
+                            if vp:
+                                var_ptrs.append(vp)
+                            cls_b = _vt_names.get(struct.unpack_from("<Q", lb, 0x00)[0])
+                            if cls_b == "CMilitaryProductionLine":
+                                fac_b = int(struct.unpack_from("<i", lb, ML_FACTORIES)[0])
+                                arr_d = int(struct.unpack_from("<Q", lb, O.ML_EFFICIENCY_ARR)[0])
+                                arr_sz = int(struct.unpack_from("<i", lb, O.ML_EFFICIENCY_ARR + 0x0C)[0])
+                                if 0x10000 < arr_d < 0x7F0000000000 and 0 < arr_sz <= 256:
+                                    n_read = min(arr_sz, max(fac_b, 1))
+                                    eff_reqs.append((arr_d, n_read * 8))
+                                    eff_owners.append((l, n_read))
+                    uniq_v = list(dict.fromkeys(var_ptrs))
+                    reqs2 = [(vp, 0x48) for vp in uniq_v] + eff_reqs
+                    if reqs2:
+                        blks2 = _fm.read_batch(p, reqs2)
+                        if blks2 is not None and len(blks2) == len(reqs2):
+                            nv = len(uniq_v)
+                            heap_reqs = []
+                            heap_owners = []
+                            for vp, vb in zip(uniq_v, blks2[:nv]):
+                                if vb is not None and len(vb) == 0x48:
+                                    var_blk_map[vp] = vb
+                                    s_len = struct.unpack_from("<Q", vb, O.VARIANT_NAME + 0x10)[0]
+                                    s_cap = struct.unpack_from("<Q", vb, O.VARIANT_NAME + 0x18)[0]
+                                    if 0 < s_len <= s_cap < 256 and s_cap > 15:
+                                        s_ptr = struct.unpack_from("<Q", vb, O.VARIANT_NAME)[0]
+                                        if 0x10000 < s_ptr < 0x7F0000000000:
+                                            heap_reqs.append((s_ptr, s_len))
+                                            heap_owners.append(vp)
+                            for (l, n_read), eb in zip(eff_owners, blks2[nv:]):
+                                if eb is not None and len(eb) == n_read * 8:
+                                    eff_raw_map[l] = (n_read, eb)
+                            if heap_reqs:
+                                h_blks = _fm.read_batch(p, heap_reqs)
+                                if h_blks is not None and len(h_blks) == len(heap_reqs):
+                                    for vp, hb in zip(heap_owners, h_blks):
+                                        if hb is not None:
+                                            var_heap_str[vp] = hb
+            except Exception:
+                line_blk_map = {}
+                var_blk_map = {}
+                var_heap_str = {}
+                eff_raw_map = {}
+
+        for i, l in enumerate(line_ptrs):
+            lb = line_blk_map.get(l)
+            if lb is not None:
+                v = struct.unpack_from("<Q", lb, ML_VARIANT)[0]
+                vb = var_blk_map.get(v) if v else None
+                if vb is not None:
+                    eid = int(struct.unpack_from("<i", vb, EV_TYPE_ID)[0])
+                    # 批读解析 MSVC std::string 变体名（SSO <= 15 直接切片，堆串查 var_heap_str）
                     vname = None
-                try:
-                    vh = self.handle_of(v)
-                    if isinstance(vh, dict) and vh.get("type"):
-                        vhandle = [int(vh["type"]), int(vh["id"])]
-                except Exception:
+                    try:
+                        s_len = struct.unpack_from("<Q", vb, O.VARIANT_NAME + 0x10)[0]
+                        s_cap = struct.unpack_from("<Q", vb, O.VARIANT_NAME + 0x18)[0]
+                        if 0 < s_len <= s_cap < 256 and s_cap >= 15:
+                            if s_cap <= 15:
+                                raw_s = vb[O.VARIANT_NAME:O.VARIANT_NAME + s_len]
+                                vname = raw_s.decode("utf-8", "replace") or None
+                            elif v in var_heap_str:
+                                vname = var_heap_str[v].decode("utf-8", "replace") or None
+                            else:
+                                vname = item_name(p, v + O.VARIANT_NAME) or None
+                    except Exception:
+                        vname = None
                     vhandle = None
-            cost = p.i64(l + ML_UNIT_COST) / O.FIXED
-            icpd = p.i64(l + ML_OUTPUT) / O.FIXED
-            _cls = _vt_names.get(p.u64(l))
-            if _cls is None:
-                _cls = self.oi.class_of(l)
-            _fac = p.i32(l + ML_FACTORIES)
-            _max_eff = p.i32(l + ML_MAX_EFFICIENCY)
+                    ht, hi = struct.unpack_from("<ii", vb, O.VARIANT_HANDLE)
+                    if ht > 0 and hi >= 0:
+                        vhandle = [int(ht), int(hi)]
+                    else:
+                        try:
+                            vh = self.handle_of(v)
+                            if isinstance(vh, dict) and vh.get("type"):
+                                vhandle = [int(vh["type"]), int(vh["id"])]
+                        except Exception:
+                            vhandle = None
+                else:
+                    eid = p.i32(v + EV_TYPE_ID) if v else None
+                    vname = None
+                    vhandle = None
+                    if v:
+                        try:
+                            raw_vn = item_name(p, v + O.VARIANT_NAME)
+                            if raw_vn:
+                                vname = raw_vn
+                        except Exception:
+                            vname = None
+                        try:
+                            vh = self.handle_of(v)
+                            if isinstance(vh, dict) and vh.get("type"):
+                                vhandle = [int(vh["type"]), int(vh["id"])]
+                        except Exception:
+                            vhandle = None
+                cost = struct.unpack_from("<q", lb, ML_UNIT_COST)[0] / O.FIXED
+                icpd = struct.unpack_from("<q", lb, ML_OUTPUT)[0] / O.FIXED
+                _cls = _vt_names.get(struct.unpack_from("<Q", lb, 0x00)[0])
+                if _cls is None:
+                    _cls = self.oi.class_of(l)
+                _fac = int(struct.unpack_from("<i", lb, ML_FACTORIES)[0])
+                _max_eff = int(struct.unpack_from("<i", lb, ML_MAX_EFFICIENCY)[0])
+                _unit_prog_ic = round(struct.unpack_from("<q", lb, ML_EFF_COST)[0] / O.FIXED, 3)
+                _prio = int(struct.unpack_from("<i", lb, ML_PRIORITY)[0])
+            else:
+                v = p.u64(l + ML_VARIANT)
+                eid = p.i32(v + EV_TYPE_ID) if v else None
+                # P2 收口：透出自定义变体名（ML_VARIANT + VARIANT_NAME）与句柄，避免同底盘多变体盲视
+                vname = None
+                vhandle = None
+                if v:
+                    try:
+                        raw_vn = item_name(p, v + O.VARIANT_NAME)
+                        if raw_vn:
+                            vname = raw_vn
+                    except Exception:
+                        vname = None
+                    try:
+                        vh = self.handle_of(v)
+                        if isinstance(vh, dict) and vh.get("type"):
+                            vhandle = [int(vh["type"]), int(vh["id"])]
+                    except Exception:
+                        vhandle = None
+                cost = p.i64(l + ML_UNIT_COST) / O.FIXED
+                icpd = p.i64(l + ML_OUTPUT) / O.FIXED
+                _cls = _vt_names.get(p.u64(l))
+                if _cls is None:
+                    _cls = self.oi.class_of(l)
+                _fac = p.i32(l + ML_FACTORIES)
+                _max_eff = p.i32(l + ML_MAX_EFFICIENCY)
+                _unit_prog_ic = round(p.i64(l + ML_EFF_COST) / O.FIXED, 3)
+                _prio = p.i32(l + ML_PRIORITY)
             # P2.3 实证：CMilitaryProductionLine + 0xC0 为 CPdxArray<CFixedPoint15>（各工厂槽位实时效率）
             _eff_ratio = None
             _eff_pct = None
             if _cls == "CMilitaryProductionLine":
                 try:
-                    arr_d = int(p.u64(l + O.ML_EFFICIENCY_ARR))
-                    arr_sz = int(p.i32(l + O.ML_EFFICIENCY_ARR + 0x0C))
-                    if 0x10000 < arr_d < 0x7F0000000000 and 0 < arr_sz <= 256:
-                        n_read = min(arr_sz, max(_fac, 1))
-                        raw_e = p.read(arr_d, n_read * 8)
-                        if len(raw_e) == n_read * 8:
-                            vals_e = struct.unpack("<%dq" % n_read, raw_e)
-                            active_e = vals_e[:_fac] if _fac > 0 else vals_e[:1]
-                            avg_q15 = sum(active_e) / float(len(active_e))
-                            pct_val = avg_q15 / float(O.ML_EFFICIENCY_Q15_SCALE)
-                            if 0.0 <= pct_val <= 300.0:
-                                _eff_pct = round(pct_val, 2)
-                                _eff_ratio = round(pct_val / 100.0, 4)
+                    if l in eff_raw_map:
+                        n_read, raw_e = eff_raw_map[l]
+                    else:
+                        arr_d = int(struct.unpack_from("<Q", lb, O.ML_EFFICIENCY_ARR)[0]) if lb is not None else int(p.u64(l + O.ML_EFFICIENCY_ARR))
+                        arr_sz = int(struct.unpack_from("<i", lb, O.ML_EFFICIENCY_ARR + 0x0C)[0]) if lb is not None else int(p.i32(l + O.ML_EFFICIENCY_ARR + 0x0C))
+                        if 0x10000 < arr_d < 0x7F0000000000 and 0 < arr_sz <= 256:
+                            n_read = min(arr_sz, max(_fac, 1))
+                            raw_e = p.read(arr_d, n_read * 8)
+                        else:
+                            n_read, raw_e = 0, b""
+                    if n_read > 0 and len(raw_e) == n_read * 8:
+                        vals_e = struct.unpack("<%dq" % n_read, raw_e)
+                        active_e = vals_e[:_fac] if _fac > 0 else vals_e[:1]
+                        avg_q15 = sum(active_e) / float(len(active_e))
+                        pct_val = avg_q15 / float(O.ML_EFFICIENCY_Q15_SCALE)
+                        if 0.0 <= pct_val <= 300.0:
+                            _eff_pct = round(pct_val, 2)
+                            _eff_ratio = round(pct_val / 100.0, 4)
                 except Exception:
                     _eff_ratio = None
                     _eff_pct = None
@@ -217,7 +346,7 @@ class EconomyMixin:
                 # 438.31 / 394.31 / 350.31, i.e. hulls at different completion
                 # stages.  The old name `effective_cost` implied a modified price
                 # and was simply wrong.
-                "unit_progress_ic": round(p.i64(l + ML_EFF_COST) / O.FIXED, 3),
+                "unit_progress_ic": _unit_prog_ic,
                 # +0x30 is IC per day for the whole line, not units per day:
                 # one dockyard line reads 2.935 = 2.5 base x 1.174, and
                 # industrial_capacity_dockyard_factor is exactly +0.174.
@@ -226,7 +355,7 @@ class EconomyMixin:
                 "efficiency": _eff_ratio,
                 "efficiency_pct": _eff_pct,
                 "max_efficiency": _max_eff,
-                "priority": p.i32(l + ML_PRIORITY),
+                "priority": _prio,
                 "class": _cls,
             }
             # 2026-11-26 (P2-9): CNavalProductionLine+0xC8 实测为引擎单舰船坞硬上限

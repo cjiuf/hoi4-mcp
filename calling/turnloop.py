@@ -794,10 +794,12 @@ class TurnLoop:
                         for _t in ap_wake_triggers[:5]:
                             reasons.append("autopilot[%s]: %s" % (_t.get("floor"), _t.get("detail")))
 
-            # 2026-12-03 (P2.2): 空降突袭状态机 Kernel Floor 轻扫（无 ARMED 任务时 O(1) 短路零读内存；
-            # 条件全部就绪时同帧触发空降并无条件强制停表交还模型）
+            # 2026-12-03 (P2.2 / P3.1): 空降突袭与海狮联合突击状态机 Kernel Floor 轻扫
+            # （无 ARMED 任务时 O(1) 短路零读内存；条件全部就绪时同帧触发并无条件强制停表交还模型）
             paradrop_woke = False
             paradrop_event = None
+            coastal_woke = False
+            coastal_event = None
             try:
                 import paradrop_sm as _psm
                 _p_res = _psm.poll_paradrop_assault(g, cur_enemies=cur.get("enemies"))
@@ -805,6 +807,11 @@ class TurnLoop:
                     paradrop_woke = True
                     paradrop_event = _p_res
                     reasons.append(_p_res.get("wake_reason") or "paradrop_assault_triggered")
+                _c_res = _psm.poll_coastal_assault(g, cur_enemies=cur.get("enemies"))
+                if _c_res.get("should_wake"):
+                    coastal_woke = True
+                    coastal_event = _c_res
+                    reasons.append(_c_res.get("wake_reason") or "coastal_assault_triggered")
             except Exception:
                 pass
 
@@ -965,7 +972,7 @@ class TurnLoop:
                     ("wargoals" in prev and "wargoals" in cur and (cur["wargoals"] - prev["wargoals"]))
                     or ("justifying" in prev and "justifying" in cur and (prev["justifying"] - cur["justifying"]))
                 )
-                if want_pause or timed_out or cancelled or red_dot_blocking or peace_woke or wargoal_woke or ap_floor_woke or paradrop_woke:
+                if want_pause or timed_out or cancelled or red_dot_blocking or peace_woke or wargoal_woke or ap_floor_woke or paradrop_woke or coastal_woke:
                     paused = self._force_pause_safe(g)
                 else:
                     paused = paused_before_force
@@ -985,7 +992,9 @@ class TurnLoop:
                     stall_reason = "window_minimized_or_unresponsive"
                 else:
                     stall_reason = None
-                if paradrop_woke:
+                if coastal_woke:
+                    wake_kind = "coastal_assault"
+                elif paradrop_woke:
                     wake_kind = "paradrop_assault"
                 elif peace_woke or is_peace_open:
                     wake_kind = "peace_conference"
@@ -1055,6 +1064,8 @@ class TurnLoop:
                     ret["obsolete_lines"] = obsolete_unlocked
                 if paradrop_event is not None:
                     ret["paradrop_assault"] = paradrop_event
+                if coastal_event is not None:
+                    ret["coastal_assault"] = coastal_event
                 return ret
             prev = cur
 
