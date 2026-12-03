@@ -87,9 +87,9 @@ else:
 CB_GROUND_STR, CB_GROUND_ORG = O.COMBAT_CB_GROUND_STR, O.COMBAT_CB_GROUND_ORG
 CB_AIR_STR, CB_AIR_ORG = O.COMBAT_CB_AIR_STR, O.COMBAT_CB_AIR_ORG
 
-A_HANDLE, A_STR, A_ORG, A_XP, A_OOS, A_TAG, A_MANPOWER = (
+A_HANDLE, A_STR, A_ORG, A_XP, A_OOS, A_TAG, A_MANPOWER, A_KILLED = (
     O.COMBAT_A_HANDLE, O.COMBAT_A_STR, O.COMBAT_A_ORG, O.COMBAT_A_XP,
-    O.COMBAT_A_OOS, O.COMBAT_A_TAG, O.COMBAT_A_MANPOWER,
+    O.COMBAT_A_OOS, O.COMBAT_A_TAG, O.COMBAT_A_MANPOWER, O.COMBAT_A_KILLED,
 )
 PROV_ID = O.PROV_ID
 
@@ -113,7 +113,7 @@ def _side(g, combatant, tagof):
     p = g.p
     if not combatant:
         return {"tags": [], "front": 0, "reserves": None, "retreating": None,
-                "in_combat": None, "org": 0.0, "hp": 0.0,
+                "in_combat": None, "org": 0.0, "hp": 0.0, "killed": 0,
                 "damage_rates_known": DAMAGE_RATES,
                 "org_damage_taken_rate": None, "str_damage_taken_rate": None,
                 "air_org_damage": None, "avg_org": 0.0,
@@ -125,13 +125,21 @@ def _side(g, combatant, tagof):
     allv = front + res
     org = sum(_fx(p, d + A_ORG) for d in allv)
     hp = sum(_fx(p, d + A_STR) for d in allv)
+    killed = 0
+    for d in allv:
+        try:
+            kv = int(p.i32(d + A_KILLED))
+            if 0 <= kv <= 10_000_000:
+                killed += kv
+        except Exception:
+            pass
     return {
         "tags": sorted({tagof.get(p.i32(d + A_TAG)) for d in allv} - {None}),
         "front": len(front),
         "reserves": len(res) if CB_RESERVES is not None else None,
         "retreating": len(ret) if CB_RETREAT is not None else None,
         "in_combat": len(every) if CB_ALL is not None else None,
-        "org": round(org, 1), "hp": round(hp, 1),
+        "org": round(org, 1), "hp": round(hp, 1), "killed": killed,
         "damage_rates_known": DAMAGE_RATES,
         "org_damage_taken_rate": (round(_fx(p, combatant + CB_GROUND_ORG), 3)
                                   if DAMAGE_RATES else None),
@@ -177,6 +185,8 @@ def combats(g, only_mine=True, me=None):
     # while Italy had four.  Callers that ask about another country pass it in.
     me = me or g.player_tag()
     tagof = _country_id_map(g)
+    cur_date_raw = _current_date_raw(g)
+    pid = getattr(p, "pid", None)
     out = []
     for c in combat_ptrs:
         try:
@@ -204,6 +214,30 @@ def combats(g, only_mine=True, me=None):
         }
         rec.update(verdict(us, them))
         rec["_us"], rec["_them"] = us, them
+        is_atk = we_attack(g, rec) if mine else None
+        side_sig = (
+            tuple(sorted(str(t) for t in (us.get("tags") or ()))),
+            tuple(sorted(str(t) for t in (them.get("tags") or ()))),
+        )
+        sample = {
+            "date_raw": cur_date_raw,
+            "our_org": float(us.get("org") or 0.0),
+            "their_org": float(them.get("org") or 0.0),
+            "our_hp": float(us.get("hp") or 0.0),
+            "their_hp": float(them.get("hp") or 0.0),
+            "our_killed": int(us.get("killed") or 0),
+            "their_killed": int(them.get("killed") or 0),
+        }
+        tr = record_combat_trend(pid, rec.get("province"), side_sig, sample, is_we_attack=is_atk)
+        rec["we_attack"] = is_atk
+        rec["bubble"] = tr["bubble"]
+        rec["stop_attack_hint"] = tr["stop_attack_hint"]
+        rec["trend"] = tr
+        if rec.get("verdict") == "unknown" and tr["bubble"] in ("green", "yellow", "red"):
+            rec["verdict"] = {"green": "winning", "yellow": "even", "red": "losing"}[tr["bubble"]]
+            rec["org_edge"] = tr["org_edge"]
+            rec["verdict_source"] = "trend_delta"
+            rec.pop("why_unknown", None)
         out.append(rec)
     return out
 
@@ -272,8 +306,189 @@ _HIST = {}
 # Baseline captured by activity() for the OTHER reader in the same request, so
 # activity + active_division_combats do not consume each other's delta.
 _LAST_PREV = {}
+# 跨帧红/黄/绿泡趋势追踪样本缓存：key=(pid, province_id, side_sig) -> 最近 3 次样本列表
+_COMBAT_TREND_HIST = {}
 _SS.register_cache("combat._HIST", container=_HIST)
 _SS.register_cache("combat._LAST_PREV", container=_LAST_PREV)
+_SS.register_cache("combat._COMBAT_TREND_HIST", container=_COMBAT_TREND_HIST)
+
+TREND_MAX_SAMPLES = 3
+TREND_MAX_GAP_HOURS = 24 * 30
+TREND_EPS_ORG_PER_DAY = 0.05
+TREND_GREEN_EDGE = 1.25
+TREND_RED_EDGE = 0.80
+
+
+def _current_date_raw(g):
+    """纯只读获取当前游戏小时时间戳（无时钟源时返回 None）。"""
+    fn = getattr(g, "date_raw", None)
+    if callable(fn):
+        try:
+            v = fn()
+            if v is not None:
+                return int(v)
+        except Exception:
+            pass
+    fn_d = getattr(g, "date", None)
+    if callable(fn_d):
+        try:
+            d = fn_d() or {}
+            if isinstance(d, dict) and d.get("raw") is not None:
+                return int(d["raw"])
+        except Exception:
+            pass
+    return None
+
+
+def evaluate_combat_trend(
+    hist,
+    *,
+    is_we_attack=None,
+    green_edge=TREND_GREEN_EDGE,
+    red_edge=TREND_RED_EDGE,
+):
+    """基于同一场战斗最近 <=3 次跨帧样本评估红/黄/绿/init 泡泡趋势（纯函数，0 副作用）。"""
+    base = {
+        "bubble": "init",
+        "dt_hours": 0,
+        "samples": len(hist) if hist else 0,
+        "our_org_loss_per_day": None,
+        "their_org_loss_per_day": None,
+        "est_days_we_break": None,
+        "est_days_they_break": None,
+        "org_edge": None,
+        "our_killed_delta": 0,
+        "their_killed_delta": 0,
+        "we_attack": is_we_attack,
+        "stop_attack_hint": False,
+        "reason": "first_sample_or_paused",
+    }
+    if not hist or len(hist) < 2:
+        return base
+    first = hist[0]
+    cur = hist[-1]
+    t0 = first.get("date_raw")
+    t1 = cur.get("date_raw")
+    if t0 is None or t1 is None:
+        base["reason"] = "no_clock"
+        return base
+    dt_hours = int(t1) - int(t0)
+    if dt_hours < 1:
+        base["dt_hours"] = dt_hours
+        base["reason"] = "paused_or_same_hour"
+        return base
+
+    dt_days = dt_hours / 24.0
+    our_org_now = max(0.0, float(cur.get("our_org") or 0.0))
+    their_org_now = max(0.0, float(cur.get("their_org") or 0.0))
+    our_org_drop = float(first.get("our_org") or 0.0) - our_org_now
+    their_org_drop = float(first.get("their_org") or 0.0) - their_org_now
+    our_loss_day = round(max(0.0, our_org_drop) / dt_days, 2)
+    their_loss_day = round(max(0.0, their_org_drop) / dt_days, 2)
+
+    our_hp_drop = max(0.0, float(first.get("our_hp") or 0.0) - float(cur.get("our_hp") or 0.0))
+    their_hp_drop = max(0.0, float(first.get("their_hp") or 0.0) - float(cur.get("their_hp") or 0.0))
+    our_k_delta = max(0, int(cur.get("our_killed") or 0) - int(first.get("our_killed") or 0))
+    their_k_delta = max(0, int(cur.get("their_killed") or 0) - int(first.get("their_killed") or 0))
+
+    est_we = round(our_org_now / our_loss_day, 2) if our_loss_day >= TREND_EPS_ORG_PER_DAY else None
+    est_they = round(their_org_now / their_loss_day, 2) if their_loss_day >= TREND_EPS_ORG_PER_DAY else None
+
+    if our_loss_day >= TREND_EPS_ORG_PER_DAY and their_loss_day >= TREND_EPS_ORG_PER_DAY:
+        if est_they is not None and est_they > 0:
+            org_edge = round(min(99.0, est_we / est_they), 2)
+        else:
+            org_edge = 99.0
+        if org_edge >= green_edge:
+            bubble = "green"
+        elif org_edge <= red_edge:
+            bubble = "red"
+        else:
+            bubble = "yellow"
+        reason = "org_rate_delta"
+    elif their_loss_day >= TREND_EPS_ORG_PER_DAY:
+        org_edge = 99.0
+        bubble = "green"
+        reason = "enemy_org_falling_only"
+    elif our_loss_day >= TREND_EPS_ORG_PER_DAY:
+        org_edge = 0.0
+        bubble = "red"
+        reason = "our_org_falling_only"
+    else:
+        # 双方 org 均未净下降（例如增援拉高总量）时，按伤亡/HP 消耗比判定；若零消耗则诚实标 init
+        our_sig = our_k_delta + our_hp_drop * 10.0
+        their_sig = their_k_delta + their_hp_drop * 10.0
+        if max(our_sig, their_sig) >= 1.0:
+            ratio = (their_sig + 1e-6) / (our_sig + 1e-6)
+            org_edge = round(min(99.0, ratio), 2)
+            if ratio >= green_edge:
+                bubble = "green"
+            elif ratio <= red_edge:
+                bubble = "red"
+            else:
+                bubble = "yellow"
+            reason = "casualty_hp_delta"
+        else:
+            org_edge = None
+            bubble = "init"
+            reason = "no_measurable_loss"
+
+    return {
+        "bubble": bubble,
+        "dt_hours": dt_hours,
+        "samples": len(hist),
+        "our_org_loss_per_day": our_loss_day,
+        "their_org_loss_per_day": their_loss_day,
+        "est_days_we_break": est_we,
+        "est_days_they_break": est_they,
+        "org_edge": org_edge,
+        "our_killed_delta": our_k_delta,
+        "their_killed_delta": their_k_delta,
+        "we_attack": is_we_attack,
+        "stop_attack_hint": bool(bubble == "red" and is_we_attack is True),
+        "reason": reason,
+    }
+
+
+def record_combat_trend(pid, province_id, side_sig, sample, *, is_we_attack=None, store=None):
+    """记录单场战斗样本并计算跨帧红/黄/绿/init 泡泡状态（支持同小时暂停幂等与读档自动重置）。"""
+    st = _COMBAT_TREND_HIST if store is None else store
+    cur_raw = sample.get("date_raw")
+    if cur_raw is None:
+        return evaluate_combat_trend([sample], is_we_attack=is_we_attack)
+    cur_raw = int(cur_raw)
+    clean_sample = {
+        "date_raw": cur_raw,
+        "our_org": float(sample.get("our_org") or 0.0),
+        "their_org": float(sample.get("their_org") or 0.0),
+        "our_hp": float(sample.get("our_hp") or 0.0),
+        "their_hp": float(sample.get("their_hp") or 0.0),
+        "our_killed": int(sample.get("our_killed") or 0),
+        "their_killed": int(sample.get("their_killed") or 0),
+    }
+    key = (pid, int(province_id) if province_id is not None else -1, side_sig)
+    hist = list(st.get(key) or ())
+    if hist:
+        last_raw = int(hist[-1]["date_raw"])
+        if cur_raw < last_raw or (cur_raw - last_raw) > TREND_MAX_GAP_HOURS:
+            # 读旧档倒退或间隔超过 30 天（新战役）：重置样本基线
+            hist = [clean_sample]
+        elif cur_raw == last_raw:
+            # 游戏暂停同小时重复轮询：覆写末帧但保留前序跨帧历史，避免冲掉既有趋势
+            hist[-1] = clean_sample
+        else:
+            hist.append(clean_sample)
+            if len(hist) > TREND_MAX_SAMPLES:
+                hist = hist[-TREND_MAX_SAMPLES:]
+    else:
+        hist = [clean_sample]
+    if key not in st and len(st) >= 512:
+        try:
+            st.pop(next(iter(st)))
+        except StopIteration:
+            pass
+    st[key] = hist
+    return evaluate_combat_trend(hist, is_we_attack=is_we_attack)
 
 
 def _scan(g, tags=None):
@@ -378,8 +593,8 @@ A_TMPL = O.COMBAT_A_TMPL
 # division (verified on a battle where `killed` was moving 104 -> 157).  Kept
 # only so nobody re-derives them; the live signal is A_KILLED plus str/org
 # deltas, see _scan()/activity() above.
-A_STR_DAMAGE, A_ORG_DAMAGE, A_KILLED = (
-    O.COMBAT_A_STR_DAMAGE, O.COMBAT_A_ORG_DAMAGE, O.COMBAT_A_KILLED,
+A_STR_DAMAGE, A_ORG_DAMAGE = (
+    O.COMBAT_A_STR_DAMAGE, O.COMBAT_A_ORG_DAMAGE,
 )
 
 

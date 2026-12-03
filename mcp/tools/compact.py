@@ -39,7 +39,9 @@ def _turn_brief(a):
     "selectable_focuses, research_available (includes start_year/ahead_years/cost_days), "
     "advisors, idea_catalog (unified laws/ideas/advisors with slot & cost), decisions, "
     "armies, templates (division template composition & real engine paradrop counts), "
-    "war_readiness, combat, stockpile, resources, state, peace, air, navy, "
+    "war_readiness, combat, front_topology (read-only theatre topology, bubbles, supply "
+    "bottlenecks, air cover & encirclement/port opportunities), stockpile, resources, "
+    "state, peace, air, navy, "
     "paradrop_targets, garrison, staff, health, autopilot (active Standing Orders & journal), "
     "strategy_catalog (auditable strategy formulas).",
     dict(
@@ -52,6 +54,10 @@ def _turn_brief(a):
                     "topic": {"type": "string"},
                     "tag": {"type": "string"},
                     "target": {"type": "string"},
+                    "enemy_tag": {"type": "string"},
+                    "include_cuts": {"type": "boolean"},
+                    "include_ports": {"type": "boolean"},
+                    "max_theatres": {"type": "integer"},
                     "template": {"type": "string"},
                     "filter": {"type": "string"},
                     "slot": {"type": "string"},

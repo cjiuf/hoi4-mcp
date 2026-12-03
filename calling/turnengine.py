@@ -81,7 +81,7 @@ ALLOWED_ACTIONS = {
     "ack_autopilot",
 }
 
-# 允许的只读按需深查（逃生舱）主题（20 个，含 autopilot / strategy_catalog / idea_catalog）
+# 允许的只读按需深查（逃生舱）主题（24 个，含 front_topology / autopilot / strategy_catalog / idea_catalog）
 ALLOWED_INSPECT_TOPICS = {
     "country",
     "events",
@@ -94,6 +94,7 @@ ALLOWED_INSPECT_TOPICS = {
     "templates",
     "war_readiness",
     "combat",
+    "front_topology",
     "stockpile",
     "resources",
     "state",
@@ -951,6 +952,17 @@ def _render_brief_markdown(data):
     else:
         lines.append("- 告警: 无")
 
+    # 2026-12-03 (P0.4): 轻量战前/备战窗口提醒（硬控 <= 70 tokens；无触发窗口时 0 行）
+    advisories = data.get("advisories") or []
+    if advisories:
+        try:
+            import milestones as _ms
+            adv_lines = _ms.format_advisories_markdown(advisories)
+            if adv_lines:
+                lines.extend(adv_lines)
+        except Exception:
+            pass
+
     # 核心国家数值一行化（仅展示可用字段，不输出无意义的 ?）
     xp = c.get("experience") or {}
     pp_str = _fmt_num(c.get("political_power"), 0)
@@ -1127,17 +1139,32 @@ def _render_brief_markdown(data):
         if extra_e > 0:
             lines.append("- … 另有 %d 个待处理事件（可用 `hoi4_inspect(events)` 查看）" % extra_e)
 
-    # 条件展开 2：活跃战斗（仅在开战或有战斗时展开）
+    # 条件展开 2：战区态势摘要与活跃战斗（和平期 0 行 0 token；战时期硬控 <= 150 tokens）
+    front_summary = data.get("front_summary")
+    if data["war"].get("at_war") and isinstance(front_summary, dict):
+        try:
+            import front_topology as _ft
+            ft_lines = _ft.format_brief_section(front_summary)
+            if ft_lines:
+                lines.append("")
+                lines.extend(ft_lines)
+        except Exception:
+            pass
+
     combats = data["war"].get("combats") or []
     if combats:
         lines.append("\n## 活跃地面战斗 (%d)" % len(combats))
         for cb in combats[:12]:
             us = cb.get("us") or {}
             them = cb.get("them") or {}
+            bub = cb.get("bubble")
+            bub_tag = (" [%s]" % bub.upper()[0]) if bub in ("green", "yellow", "red") else ""
+            if cb.get("stop_attack_hint"):
+                bub_tag += "(停攻)"
             lines.append(
-                "- 省%s(%s): 我方%s师(org=%s) vs 敌方%s师(org=%s)"
+                "- 省%s(%s)%s: 我方%s师(org=%s) vs 敌方%s师(org=%s)"
                 % (
-                    cb.get("province"), cb.get("terrain") or "?",
+                    cb.get("province"), cb.get("terrain") or "?", bub_tag,
                     us.get("front", "?"), _fmt_num(us.get("org"), 0),
                     them.get("front", "?"), _fmt_num(them.get("org"), 0),
                 )
@@ -1267,6 +1294,9 @@ def _build_turn_brief_body(g, tag=None, memo=None, last_receipt=None, extra_insp
                     "terrain": r.get("terrain"),
                     "us": r.get("us"),
                     "them": r.get("them"),
+                    "bubble": r.get("bubble"),
+                    "org_edge": r.get("org_edge"),
+                    "stop_attack_hint": r.get("stop_attack_hint"),
                 }
                 for r in recs[:12]
             ]
@@ -1384,6 +1414,49 @@ def _build_turn_brief_body(g, tag=None, memo=None, last_receipt=None, extra_insp
         ap_status = None
     _timings["autopilot"] = round((time.perf_counter() - _t) * 1000.0, 2)
 
+    # 2026-12-03 (P0.3): 战时紧凑战区摘要（和平期跳过，0 ms / 0 token）
+    _t = time.perf_counter()
+    front_summary = None
+    if war_info.get("at_war"):
+        try:
+            import front_topology as _ft
+            front_summary = _ft.build_brief_front_summary(
+                g, tag=my_tag, enemies=war_info.get("enemies")
+            )
+        except Exception:
+            front_summary = None
+    _timings["front_summary"] = round((time.perf_counter() - _t) * 1000.0, 2)
+
+    # 2026-12-03 (P0.4): 轻量战前/备战窗口提醒（复用 autopilot 谓词求值，<= 70 tokens）
+    _t = time.perf_counter()
+    advisories = []
+    try:
+        import milestones as _ms
+        _army_sum = ov.get("army_summary") or {}
+        _brief_ctx = {
+            "tag": my_tag,
+            "date_raw": cur_date_raw,
+            "date_ymd": (
+                int(d_info.get("year") or 1936),
+                int(d_info.get("month") or 1),
+                int(d_info.get("day") or 1),
+            ),
+            "at_war": bool(war_info.get("at_war")),
+            "enemies": war_info.get("enemies") or [],
+            "divisions": _army_sum.get("total_divisions"),
+            "fuel": country_slim.get("fuel"),
+        }
+        advisories = _ms.evaluate_milestones(
+            g,
+            tag=my_tag,
+            brief_ctx=_brief_ctx,
+            wargoals=wargoals_brief,
+            justifying=justifying_brief,
+        )
+    except Exception:
+        advisories = []
+    _timings["milestones"] = round((time.perf_counter() - _t) * 1000.0, 2)
+
     cons_all = ov.get("construction") or []
     prod_all = ov.get("production") or []
     data = {
@@ -1432,6 +1505,8 @@ def _build_turn_brief_body(g, tag=None, memo=None, last_receipt=None, extra_insp
         "events": events_compact,
         "events_total": events_total,
         "war": war_info,
+        "front_summary": front_summary,
+        "advisories": advisories,
         "wargoals": wargoals_brief,
         "justifying": justifying_brief,
         "memo": memo,
@@ -1609,6 +1684,17 @@ def _run_inspect_one(g, topic, q, tag):
         import combat
         recs = combat.combats(g, only_mine=not bool(q.get("all"))) or []
         return {"count": len(recs), "combats": recs[:20]}
+    if topic == "front_topology":
+        import front_topology as _ft
+        en_arg = q.get("enemy_tag") or q.get("target")
+        return _ft.inspect_front_topology(
+            g,
+            tag=tag,
+            enemy_tag=str(en_arg).upper() if en_arg else None,
+            include_cuts=bool(q.get("include_cuts", True)),
+            include_ports=bool(q.get("include_ports", True)),
+            max_theatres=int(q.get("max_theatres") or 6),
+        )
     if topic == "stockpile":
         st = g.equipment_stockpile(tag, limit=40)
         return st

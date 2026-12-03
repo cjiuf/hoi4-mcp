@@ -55,6 +55,11 @@ for tomb in ("FP_CURRENT", "FP_COMPLETED", "FP_ROOT_FOCUSES",
     check(f"offsets_win.{tomb} 保持显式 None", getattr(OW, tomb) is None)
 check("offsets_win.CO_CAPITAL_STATE 已实测定位为 0x1018 且不撞 Linux 0xFF0",
       OW.CO_CAPITAL_STATE == 0x1018 and OW.CO_CAPITAL_STATE != 0xFF0)
+check("offsets_win doctrine PE 1.19.5.0 实证偏移完整一致",
+      OW.COMBAT_A_DIGIN == 0x458
+      and OW.COMBAT_A_SUPPLY_RATIO == 0x610
+      and OW.TMPL_LINE_BNS == 0x68
+      and OW.SUB_COMBAT_WIDTH == 0x58)
 
 # 3. profile_1.19.5.0.json 全部 56 个 anchors 与 offsets_win 一一对应无冲突
 prof = json.loads(
@@ -140,11 +145,11 @@ for ak, ow_name in sorted(ANCHOR_MAP.items()):
         mismatches.append((ak, ow_name, want, got))
 check("profile 全部 56 个 anchors 与 offsets_win 数值完全一致", not mismatches, mismatches)
 
-# 4. 跨 13 个核心业务模块扫描：无同名异值常量冲突，且无私自顶层十六进制硬编码回潮
+# 4. 跨 14 个核心业务模块扫描：无同名异值常量冲突，且无私自顶层十六进制硬编码回潮
 TARGET_MODS = [
     "armyops_win", "events_win", "peacewin", "trade_win", "cmdwin",
     "legality", "airops_win", "navalops_win", "combat", "unitorders",
-    "session", "game", "probe",
+    "session", "game", "probe", "doctrine",
 ]
 # 仅放行极少数历史未迁/派生表达式常量，其余顶层十六进制常量必须来自 offsets_win / offsets
 ALLOW_LITERAL_HEX = {
@@ -188,8 +193,8 @@ for k, occs in sorted(mod_vals.items()):
         if len(uniq) > 1:
             conflicts.append((k, occs))
 
-check("13 个核心模块间无同名异值偏移常量冲突", not conflicts, conflicts)
-check("13 个核心模块无未收敛的顶层十六进制硬编码偏移", not rogue_literals, rogue_literals)
+check("14 个核心模块间无同名异值偏移常量冲突", not conflicts, conflicts)
+check("14 个核心模块无未收敛的顶层十六进制硬编码偏移", not rogue_literals, rogue_literals)
 check("calling/probe.py ALLOC_OFF 已收敛至 PE G_DEFAULT_ALLOC",
       __import__("probe").ALLOC_OFF == OW.G_DEFAULT_ALLOC == 0x30FD000)
 

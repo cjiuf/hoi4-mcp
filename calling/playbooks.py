@@ -189,7 +189,17 @@ _GER = {
     "front_guards": {"FRA": {"min_garrison_per_tile": 1, "stance": "defend_only"}},
     "army_cap": 110,
     "rifle_per_division": 600,
-    # --- 1.15 reference data (not used by the operative picker) ---
+    # =========================================================================
+    # 以下为 1.15 历史静态参考字段（NOT used by the operative focus/research picker）
+    # -------------------------------------------------------------------------
+    # - 现役运行态仅读取上方 operative 表（focus_sequence / research_by_year /
+    #   construction_phases / production_rules / front_guards / army_cap）以及
+    #   下方少数辅助查询项（target_divisions_by_year / forbidden_*_keywords /
+    #   hold_focus_until_capitulated / available_cheese_tactics）；
+    # - 其余历史参考字段（focus_priority / prod_ratios / pp_spending_order /
+    #   preferred_ideas / war_Front_priorities 等）仅供人工/模型离线查阅，不锁死路径；
+    # - 战前动态窗口提醒统一收口至 calling/milestones.py（复用 autopilot 谓词求值）。
+    # =========================================================================
     "allow_manual_justification": False,
     "manual_justify_after_year": 1941,
     "target_divisions_by_year": {1936: 65, 1937: 88, 1938: 110, 1939: 135, 1940: 165, 1941: 200},
