@@ -161,3 +161,97 @@ def _create_trade(a):
         tag=a.get("tag"),
         dry_run=bool(a.get("dry_run", False)),
     )
+
+
+@tool("hoi4_equipment_variants",
+      "Read-only list of land/air/naval equipment variants (chassis, installed modules, "
+      "upgrades, obsolete flag, handle, and estimated combat stats). 0-inject.",
+      dict(TAG,
+           category={"type": "string", "description": "Optional filter: land | air | naval | chassis substring"},
+           include_obsolete=_BOOL,
+           include_blank_chassis=_BOOL))
+def _equipment_variants(a):
+    return game().equipment_variants(
+        tag=a.get("tag"),
+        category=a.get("category"),
+        include_obsolete=bool(a.get("include_obsolete", False)),
+        include_blank_chassis=bool(a.get("include_blank_chassis", True)),
+    )
+
+
+@tool("hoi4_unlocked_modules",
+      "Read-only list of unlocked equipment modules per slot for a given chassis or archetype "
+      "(based on current researched techs and active variants). 0-inject.",
+      dict(TAG,
+           archetype={"type": "string", "description": "Equipment archetype (e.g. medium_tank_chassis, small_plane_airframe)"},
+           chassis={"type": "string", "description": "Exact chassis key (e.g. medium_tank_chassis_1, ship_hull_light_2)"}))
+def _unlocked_modules(a):
+    return game().unlocked_modules(
+        tag=a.get("tag"),
+        archetype=a.get("archetype"),
+        chassis=a.get("chassis"),
+    )
+
+
+@tool("hoi4_design_equipment_preset",
+      "Create a land/air/naval equipment variant from a battle-tested preset with automatic "
+      "tech-adaptive module downgrade/trimming, XP & stat preview, CanExecute probe, and "
+      "read-back verification. Defaults to dry_run=true (0-inject preview).",
+      dict(TAG,
+           preset={"type": "string", "description": "Preset key: med_tank_soft_1938 | med_tank_1940 | sp_art_cheap | fighter_1936_meta | fighter_1940_meta | cas_1938 | nav_bomber_1936 | dd_cheap_screen | sub_raider_1940"},
+           name=_STR,
+           auto_produce=_BOOL,
+           mark_old_obsolete=_BOOL,
+           dry_run=_BOOL),
+      ["preset"])
+def _design_equipment_preset(a):
+    return game().design_equipment_preset(
+        preset=a["preset"],
+        name=a.get("name"),
+        auto_produce=bool(a.get("auto_produce", False)),
+        mark_old_obsolete=bool(a.get("mark_old_obsolete", False)),
+        dry_run=bool(a.get("dry_run", True)),
+        tag=a.get("tag"),
+    )
+
+
+@tool("hoi4_design_equipment",
+      "Create a custom land/air/naval equipment variant for a specific chassis with exact "
+      "slot->module mapping and optional upgrades, enforced by static tech/slot/XP validation, "
+      "CanExecute check, and read-back verification. Defaults to dry_run=true.",
+      dict(TAG,
+           chassis={"type": "string", "description": "Target chassis key (e.g. medium_tank_chassis_1, small_plane_airframe_1)"},
+           name={"type": "string", "description": "Custom variant display name"},
+           modules={"type": "object", "description": "Mapping of {slot_key: module_key}"},
+           upgrades={"type": "object", "description": "Optional mapping of {upgrade_key: level}"},
+           mark_old_obsolete=_BOOL,
+           auto_produce=_BOOL,
+           dry_run=_BOOL),
+      ["chassis", "name", "modules"])
+def _design_equipment(a):
+    return game().design_equipment(
+        chassis=a["chassis"],
+        name=a["name"],
+        modules=dict(a["modules"]),
+        upgrades=a.get("upgrades"),
+        mark_old_obsolete=bool(a.get("mark_old_obsolete", False)),
+        auto_produce=bool(a.get("auto_produce", False)),
+        dry_run=bool(a.get("dry_run", True)),
+        tag=a.get("tag"),
+    )
+
+
+@tool("hoi4_set_variant_obsolete",
+      "Mark an equipment variant as obsolete (or active again) via CSetObsoleteEquipmentVariantCommand.",
+      dict(TAG,
+           variant={"type": "string", "description": "Variant display name or hex pointer"},
+           obsolete=_BOOL,
+           dry_run=_BOOL),
+      ["variant"])
+def _set_variant_obsolete(a):
+    return game().set_variant_obsolete(
+        variant=a["variant"],
+        obsolete=bool(a.get("obsolete", True)),
+        tag=a.get("tag"),
+        dry_run=bool(a.get("dry_run", False)),
+    )

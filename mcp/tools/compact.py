@@ -40,7 +40,9 @@ def _turn_brief(a):
     "advisors, idea_catalog (unified laws/ideas/advisors with slot & cost), decisions, "
     "armies, templates (division template composition & real engine paradrop counts), "
     "war_readiness, combat, front_topology (read-only theatre topology, bubbles, supply "
-    "bottlenecks, air cover & encirclement/port opportunities), stockpile, resources, "
+    "bottlenecks, air cover & encirclement/port opportunities), equipment_designer "
+    "(read-only land/air/naval variants, unlocked chassis/modules & adaptive preset previews), "
+    "stockpile, resources, "
     "state, peace, air, navy, "
     "paradrop_targets, garrison, staff, health, autopilot (active Standing Orders & journal), "
     "strategy_catalog (auditable strategy formulas).",
@@ -58,6 +60,10 @@ def _turn_brief(a):
                     "include_cuts": {"type": "boolean"},
                     "include_ports": {"type": "boolean"},
                     "max_theatres": {"type": "integer"},
+                    "category": {"type": "string"},
+                    "chassis": {"type": "string"},
+                    "include_obsolete": {"type": "boolean"},
+                    "include_modules": {"type": "boolean"},
                     "template": {"type": "string"},
                     "filter": {"type": "string"},
                     "slot": {"type": "string"},

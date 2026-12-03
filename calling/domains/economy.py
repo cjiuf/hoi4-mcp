@@ -710,14 +710,50 @@ class EconomyMixin:
             pass
         return out
 
-    def _variant_for(self, equipment, tag=None):
-        """(variant_ptr, handle) of an ACTIVE equipment variant we can produce."""
+    def _variant_for(self, equipment, tag=None, variant_name=None, variant_handle=None):
+        """(variant_ptr, handle) of an ACTIVE equipment variant we can produce.
+
+        支持按 ``variant_handle``（``[70, id]`` 或打包 u64）或 ``variant_name`` 精准定位；
+        同底盘存在多个未过时变体时，优先返回非过时且最新创建的命名变体，保持 100% 向后兼容。
+        """
         p = self.p
         self._load_equipment()
         prod = p.u64(self._c(tag).ptr + CO_PRODUCTION)
-        for v in _arr(p, prod, PS_VARIANTS_ACTIVE):
-            if self._eq_by_id.get(p.i32(v + EV_TYPE_ID)) == equipment:
+        active = _arr(p, prod, PS_VARIANTS_ACTIVE)
+
+        want_h = None
+        if variant_handle is not None:
+            if isinstance(variant_handle, (list, tuple)) and len(variant_handle) == 2:
+                want_h = (int(variant_handle[0]), int(variant_handle[1]))
+            elif isinstance(variant_handle, int):
+                want_h = (int(variant_handle) & 0xFFFFFFFF, (int(variant_handle) >> 32) & 0xFFFFFFFF)
+
+        if want_h is not None:
+            for v in active:
+                h = self.handle_of(v)
+                if (int(h.get("type", 0)), int(h.get("id", 0))) == want_h:
+                    return v, h
+            return None, None
+
+        want_vname = str(variant_name).strip().lower() if variant_name else None
+        eq_low = str(equipment or "").strip().lower()
+        cands = []
+        for v in active:
+            eq_key = self._eq_by_id.get(p.i32(v + EV_TYPE_ID))
+            vnm = item_name(p, v + O.VARIANT_NAME) if hasattr(O, "VARIANT_NAME") else ""
+            if want_vname:
+                if vnm and vnm.lower() == want_vname and (not equipment or eq_key == equipment):
+                    return v, self.handle_of(v)
+                continue
+            if eq_key == equipment:
+                obs = bool(p.u8(v + O.VARIANT_OBSOLETE)) if hasattr(O, "VARIANT_OBSOLETE") else False
+                h = self.handle_of(v)
+                cands.append((not obs, bool(vnm), int(h.get("id", 0)), v, h))
+            elif eq_low and vnm and vnm.lower() == eq_low:
                 return v, self.handle_of(v)
+        if cands:
+            cands.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+            return cands[0][3], cands[0][4]
         return None, None
 
     def set_production_line_equipment(self, line_index: int, equipment: str, tag=None,
@@ -858,7 +894,8 @@ class EconomyMixin:
         raise NotImplementedError("set_production_line_equipment requires Windows PE 1.19.5.0")
 
     def create_production_line(self, equipment: str, tag=None, dry_run=False,
-                               move_to_front: bool = False):
+                               move_to_front: bool = False,
+                               variant_handle=None, variant_name: str = None):
         """Create a brand-new production line for an equipment variant.
 
         This used to be a coin flip: the command's two handle slots were never
@@ -886,7 +923,9 @@ class EconomyMixin:
         prod = p.u64(c.ptr + CO_PRODUCTION)
         before_ptrs = _arr(p, prod, PS_MIL_LINES)
         before = len(before_ptrs)
-        var, vh = self._variant_for(equipment, tag)
+        var, vh = self._variant_for(
+            equipment, tag, variant_name=variant_name, variant_handle=variant_handle
+        )
         if var is None:
             avail = sorted({self._eq_by_id.get(p.i32(v + EV_TYPE_ID))
                             for v in _arr(p, prod, PS_VARIANTS_ACTIVE)} - {None})
@@ -1120,3 +1159,114 @@ class EconomyMixin:
             a = r + RES_ARRAY + i * RES_STRIDE
             out[nm] = round(p.i64(a) / O.FIXED, 2)
         return out
+
+    # ------------------------------------------------------- P1 装备设计器接口
+    def equipment_variants(
+        self,
+        tag=None,
+        category=None,
+        include_obsolete: bool = False,
+        include_blank_chassis: bool = True,
+    ):
+        """纯只读列出国家现役/全部可设计装备变体（底盘、模块、升级、过时状态，0 注入）。"""
+        import variant_win as _vw
+        return _vw.equipment_variants(
+            self,
+            tag=tag,
+            category=category,
+            include_obsolete=bool(include_obsolete),
+            include_blank_chassis=bool(include_blank_chassis),
+        )
+
+    def unlocked_modules(self, tag=None, archetype=None, chassis=None):
+        """纯只读查询国家指定底盘/原型在各槽位已解锁的合法模块列表（0 注入）。"""
+        import variant_win as _vw
+        return _vw.unlocked_modules(self, tag=tag, archetype=archetype, chassis=chassis)
+
+    def design_equipment_preset(
+        self,
+        preset: str,
+        *,
+        name=None,
+        auto_produce: bool = False,
+        mark_old_obsolete: bool = False,
+        dry_run: bool = True,
+        probe_can_execute: bool = False,
+        tag=None,
+    ):
+        """一键套用老手蓝图预设并按国家已研科技自适应降级裁剪。"""
+        import variant_win as _vw
+        return _vw.design_equipment_preset(
+            self,
+            preset=preset,
+            name=name,
+            auto_produce=bool(auto_produce),
+            mark_old_obsolete=bool(mark_old_obsolete),
+            dry_run=bool(dry_run),
+            probe_can_execute=bool(probe_can_execute),
+            tag=tag,
+        )
+
+    def design_equipment(
+        self,
+        chassis: str,
+        name: str,
+        modules: dict,
+        *,
+        upgrades=None,
+        mark_old_obsolete: bool = False,
+        auto_produce: bool = False,
+        dry_run: bool = True,
+        probe_can_execute: bool = False,
+        tag=None,
+    ):
+        """自由定制并创建装备变体（支持陆/空/海任意可设计底盘）。"""
+        import variant_win as _vw
+        return _vw.design_equipment(
+            self,
+            chassis=chassis,
+            name=name,
+            modules=modules,
+            upgrades=upgrades,
+            mark_old_obsolete=bool(mark_old_obsolete),
+            auto_produce=bool(auto_produce),
+            dry_run=bool(dry_run),
+            probe_can_execute=bool(probe_can_execute),
+            tag=tag,
+        )
+
+    def set_variant_obsolete(
+        self,
+        variant,
+        obsolete: bool = True,
+        *,
+        tag=None,
+        dry_run: bool = False,
+    ):
+        """标记指定装备变体为过时或恢复启用。"""
+        import variant_win as _vw
+        return _vw.set_variant_obsolete(
+            self,
+            variant=variant,
+            obsolete=bool(obsolete),
+            tag=tag,
+            dry_run=bool(dry_run),
+        )
+
+    def rename_equipment_variant(
+        self,
+        variant,
+        new_name: str,
+        *,
+        tag=None,
+        dry_run: bool = False,
+    ):
+        """重命名指定装备变体。"""
+        import variant_win as _vw
+        return _vw.rename_equipment_variant(
+            self,
+            variant=variant,
+            new_name=new_name,
+            tag=tag,
+            dry_run=bool(dry_run),
+        )

@@ -44,6 +44,10 @@ ALLOWED_ACTIONS = {
     "upgrade_production",
     "rebalance_production",
     "create_production_line",
+    "design_equipment_preset",
+    "design_equipment",
+    "set_variant_obsolete",
+    "rename_equipment_variant",
     "trade",
     "housekeep",
     # 军队与战争
@@ -81,7 +85,7 @@ ALLOWED_ACTIONS = {
     "ack_autopilot",
 }
 
-# 允许的只读按需深查（逃生舱）主题（24 个，含 front_topology / autopilot / strategy_catalog / idea_catalog）
+# 允许的只读按需深查（逃生舱）主题（25 个，含 equipment_designer / front_topology / autopilot / strategy_catalog / idea_catalog）
 ALLOWED_INSPECT_TOPICS = {
     "country",
     "events",
@@ -95,6 +99,7 @@ ALLOWED_INSPECT_TOPICS = {
     "war_readiness",
     "combat",
     "front_topology",
+    "equipment_designer",
     "stockpile",
     "resources",
     "state",
@@ -203,9 +208,61 @@ ACTION_SPECS = {
     },
     "create_production_line": {
         "required": ("equipment",),
-        "optional": ("dry_run", "move_to_front"),
+        "optional": ("dry_run", "move_to_front", "variant_name", "variant_handle"),
         "aliases": {"equipment_name": "equipment"},
-        "types": {"equipment": "str", "dry_run": "bool", "move_to_front": "bool"},
+        "types": {
+            "equipment": "str",
+            "dry_run": "bool",
+            "move_to_front": "bool",
+            "variant_name": "str",
+            "variant_handle": "variant_ref",
+        },
+    },
+    "design_equipment_preset": {
+        "required": ("preset",),
+        "optional": ("name", "auto_produce", "mark_old_obsolete", "dry_run"),
+        "aliases": {"preset_name": "preset", "variant_name": "name"},
+        "types": {
+            "preset": "str",
+            "name": "str",
+            "auto_produce": "bool",
+            "mark_old_obsolete": "bool",
+            "dry_run": "bool",
+        },
+    },
+    "design_equipment": {
+        "required": ("chassis", "name", "modules"),
+        "optional": ("upgrades", "mark_old_obsolete", "auto_produce", "dry_run"),
+        "aliases": {"equipment": "chassis", "variant_name": "name"},
+        "types": {
+            "chassis": "str",
+            "name": "str",
+            "modules": "dict",
+            "upgrades": "dict_or_empty",
+            "mark_old_obsolete": "bool",
+            "auto_produce": "bool",
+            "dry_run": "bool",
+        },
+    },
+    "set_variant_obsolete": {
+        "required": ("variant",),
+        "optional": ("obsolete", "dry_run"),
+        "aliases": {"variant_handle": "variant", "name": "variant"},
+        "types": {
+            "variant": "variant_ref",
+            "obsolete": "bool",
+            "dry_run": "bool",
+        },
+    },
+    "rename_equipment_variant": {
+        "required": ("variant", "new_name"),
+        "optional": ("dry_run",),
+        "aliases": {"variant_handle": "variant", "name": "new_name"},
+        "types": {
+            "variant": "variant_ref",
+            "new_name": "str",
+            "dry_run": "bool",
+        },
     },
     "upgrade_template_preset": {
         "required": (),
@@ -563,6 +620,24 @@ def _check_arg_type(kind, val):
         if not isinstance(val, dict) or not val:
             return False, val, "必须是非空 JSON 对象"
         return True, val, None
+    if kind == "dict_or_empty":
+        if not isinstance(val, dict):
+            return False, val, "必须是 JSON 对象"
+        return True, val, None
+    if kind == "variant_ref":
+        if isinstance(val, bool):
+            return False, val, "必须是变体名、整数句柄或 [70, id] 列表"
+        if isinstance(val, int):
+            return True, int(val), None
+        if isinstance(val, str) and val.strip():
+            return True, val.strip(), None
+        if (
+            isinstance(val, list)
+            and len(val) == 2
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in val)
+        ):
+            return True, [int(val[0]), int(val[1])], None
+        return False, val, "必须是变体名、整数句柄或 [70, id] 列表"
     return True, val, None
 
 
@@ -1695,6 +1770,16 @@ def _run_inspect_one(g, topic, q, tag):
             include_ports=bool(q.get("include_ports", True)),
             max_theatres=int(q.get("max_theatres") or 6),
         )
+    if topic == "equipment_designer":
+        import variant_win as _vw
+        return _vw.inspect_equipment_designer(
+            g,
+            tag=tag,
+            category=q.get("category") or q.get("filter") or None,
+            chassis=q.get("chassis") or None,
+            include_obsolete=bool(q.get("include_obsolete", False)),
+            include_modules=bool(q.get("include_modules", False)),
+        )
     if topic == "stockpile":
         st = g.equipment_stockpile(tag, limit=40)
         return st
@@ -2018,18 +2103,59 @@ def _dispatch_action(g, op, args, tag):
             min_factories_per_line=int(args.get("min_factories_per_line", 1)),
         )
     if op == "create_production_line":
+        kw_cpl = {}
         if "move_to_front" in args:
+            kw_cpl["move_to_front"] = bool(args.get("move_to_front", False))
+        if args.get("variant_name"):
+            kw_cpl["variant_name"] = str(args["variant_name"])
+        if args.get("variant_handle") is not None:
+            kw_cpl["variant_handle"] = args["variant_handle"]
+        if kw_cpl:
             try:
                 return g.create_production_line(
                     str(args["equipment"]),
                     tag=t,
                     dry_run=bool(args.get("dry_run", False)),
-                    move_to_front=bool(args.get("move_to_front", False)),
+                    **kw_cpl,
                 )
             except TypeError:
                 pass
         return g.create_production_line(
             str(args["equipment"]),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "design_equipment_preset":
+        return g.design_equipment_preset(
+            preset=str(args["preset"]),
+            name=args.get("name"),
+            auto_produce=bool(args.get("auto_produce", False)),
+            mark_old_obsolete=bool(args.get("mark_old_obsolete", False)),
+            dry_run=bool(args.get("dry_run", True)),
+            tag=t,
+        )
+    if op == "design_equipment":
+        return g.design_equipment(
+            chassis=str(args["chassis"]),
+            name=str(args["name"]),
+            modules=dict(args["modules"]),
+            upgrades=args.get("upgrades"),
+            mark_old_obsolete=bool(args.get("mark_old_obsolete", False)),
+            auto_produce=bool(args.get("auto_produce", False)),
+            dry_run=bool(args.get("dry_run", True)),
+            tag=t,
+        )
+    if op == "set_variant_obsolete":
+        return g.set_variant_obsolete(
+            variant=args["variant"],
+            obsolete=bool(args.get("obsolete", True)),
+            tag=t,
+            dry_run=bool(args.get("dry_run", False)),
+        )
+    if op == "rename_equipment_variant":
+        return g.rename_equipment_variant(
+            variant=args["variant"],
+            new_name=str(args["new_name"]),
             tag=t,
             dry_run=bool(args.get("dry_run", False)),
         )

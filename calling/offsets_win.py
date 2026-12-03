@@ -795,6 +795,83 @@ SU_CATEGORY = 0x60
 FL_NAME = 0xD8
 REL_INDEX = 0x50
 
+# ------------------------------------------------------- DESIGN_* / VARIANT_* (装备设计器 PE 1.19.5.0 实证)
+# 2026-12-03 经 PE .rdata/.text 反汇编与 1940.01.22 GER 活档 0 注入实证：
+#   G_EQUIPMENT_DB (0x33DD300) -> CEquipmentDatabase* (vt 0x29B5F40)
+#   含 457 个 CEquipmentType*(+0x68)、37 个 CEquipmentUpgrade*(+0xB0)、312 个 CEquipmentModule*(+0xE0)
+G_EQUIPMENT_DB = 0x33DD300
+DESIGN_VT_EQ_DB = 0x29B5F40
+DESIGN_DB_EQ_TYPES = 0x68           # CPdxArray<CEquipmentType*>
+DESIGN_DB_UPGRADES = 0xB0           # CPdxArray<CEquipmentUpgrade*> (index 0 为 TNullObject)
+DESIGN_DB_MODULES = 0xE0            # CPdxArray<CEquipmentModule*> (index 0 为 TNullObject)
+
+# CEquipmentVariant (vt 0x29CE250) 活内存布局
+VARIANT_VT = 0x29CE250
+VARIANT_HANDLE = 0x08               # {i32 type=70, i32 id}
+VARIANT_OWNER_TAG = 0x1C            # i32 所属国家 tag id
+VARIANT_VERSION = 0x20              # i32 变体版本号/标志
+VARIANT_NAME = 0x28                 # std::string 自定义变体名
+VARIANT_UPGRADES = 0x68             # 嵌入式 CEquipmentUpgradesInstance (size 0x50, vt 0x283F1B0)
+VARIANT_UPGRADES_VT = 0x283F1B0
+VARIANT_UP_LEVELS = 0x70            # CPdxArray<pair<CEquipmentUpgrade*, u8 level>> (stride 0x10)
+VARIANT_UP_LOCKED = 0x88            # CPdxArray<CEquipmentUpgrade*> (stride 0x08)
+VARIANT_UP_ENABLED = 0xA0           # CPdxArray<CEquipmentUpgrade*> (stride 0x08)
+VARIANT_MODULES = 0xB8              # CPdxArray<pair<i32 slot_id, CEquipmentModule*>> (stride 0x10)
+VARIANT_EQ_TYPE = 0x3F0             # CEquipmentType*
+VARIANT_PARENT = 0x3F8              # CEquipmentVariant* 父变体指针
+VARIANT_OBSOLETE = 0x424            # u8 是否过时 (0xC378C0 实证)
+VARIANT_ICON = 0x42C                # i32 图标/角色索引
+VARIANT_MIO_HANDLE = 0x488          # u64 MIO 句柄
+
+# CEquipmentType / CEquipmentModuleSlot / CEquipmentModule / CEquipmentUpgrade
+DESIGN_ET_VALID = 0x10              # u8 有效标志
+DESIGN_ET_SLOTS = 0x70              # CPdxArray<CEquipmentModuleSlot> (stride 0x50)
+DESIGN_ET_SLOT_OVERRIDES = 0xA8     # 槽位允许分类覆写二分表 (stride 0x20)
+DESIGN_ET_XP_TYPE = 0x548           # 军种 XP 类型判定源指针
+DESIGN_SLOT_STRIDE = 0x50
+DESIGN_SLOT_ID = 0x08               # i32 LexerToken slot id
+DESIGN_SLOT_CATS = 0x18             # CPdxArray<i32> 允许模块分类 id 列表
+DESIGN_SLOT_KEY = 0x30              # std::string 槽位脚本键名
+DESIGN_VT_MODULE = 0x29B5DD0        # CEquipmentModule 虚表
+DESIGN_MOD_ID = 0x08                # i32 模块 LexerToken id
+DESIGN_MOD_VALID = 0x10             # u8 有效标志
+DESIGN_MOD_KEY = 0x18               # std::string 模块脚本键名
+DESIGN_MOD_CAT_ID = 0x40            # i32 模块所属分类 id (0xCF53E0 校验)
+DESIGN_VT_UPGRADE = 0x2A4E598       # CEquipmentUpgrade 虚表
+DESIGN_UPG_ID = 0x08                # i32 升级项 id
+DESIGN_UPG_KEY = 0x18               # std::string 升级项脚本键名
+
+# CCountryExperienceStatus 陆/海/空 XP (Q15 固定点: value / 32768.0, 0x1338880 / 0x2572DB0 实证)
+DESIGN_XP_ARMY_Q15 = 0x10
+DESIGN_XP_NAVY_Q15 = 0x28
+DESIGN_XP_AIR_Q15 = 0x40
+DESIGN_XP_Q15_SCALE = 32768
+
+# 四大装备变体写命令 (PE 1.19.5.0 .rdata/.text 实读虚表与函数序言)
+DESIGN_VT_CREATE = 0x2A9D1F0        # CCreateEquipmentVariantCommand
+DESIGN_SIZE_CREATE = 0x190
+DESIGN_FACTORY_CREATE = 0x1A37F00
+DESIGN_CTOR_CREATE = 0x1A35E90
+DESIGN_CANEXEC_CREATE = 0x1A3B020
+DESIGN_EXEC_CREATE = 0x1A38540
+DESIGN_VT_CREATE_TAIL = 0x2796C00   # +0x168 尾部嵌套对象虚表
+DESIGN_VT_UPDATE = 0x2A9D2B0        # CUpdateEquipmentVariantCommand
+DESIGN_SIZE_UPDATE = 0x180
+DESIGN_FACTORY_UPDATE = 0x1A38430
+DESIGN_CTOR_UPDATE = 0x1A36C00
+DESIGN_CANEXEC_UPDATE = 0x1A3B3A0
+DESIGN_EXEC_UPDATE = 0x1A3A3C0
+DESIGN_VT_SET_OBSOLETE = 0x2A9D7F0  # CSetObsoleteEquipmentVariantCommand
+DESIGN_SIZE_SET_OBSOLETE = 0x38
+DESIGN_CTOR_SET_OBSOLETE = 0x1A36960
+DESIGN_CANEXEC_SET_OBSOLETE = 0x1A3B340
+DESIGN_EXEC_SET_OBSOLETE = 0x1A3A050
+DESIGN_VT_RENAME = 0x2A9D670        # CRenameEquipmentVariantCommand
+DESIGN_SIZE_RENAME = 0x50
+DESIGN_CTOR_RENAME = 0x1A361D0
+DESIGN_CANEXEC_RENAME = 0x1A3B220
+DESIGN_EXEC_RENAME = 0x1A39650
+
 # ------------------------------------------------- data-driven profile overlay
 # 第二期数据驱动解耦：优先从 `calling/profile.py`（由 native/hoi4_recalc 静态重算生成）
 # 加载与当前 hoi4.exe 指纹匹配的锚点；缺失或离线环境下自动保留上方 1.19.5.0 常量回落。
