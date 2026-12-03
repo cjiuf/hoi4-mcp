@@ -12,13 +12,13 @@
 
 <p align="center">
   <b>面向 Windows x64 <code>Hearts of Iron IV 1.19.5.0</code> 的原生内存观测与合规指令自动化平台</b><br>
-  <sub>Win32 纯只读实时采集 · 引擎原生 <code>CCommandQueue</code> 合规发令 · 双模式 MCP（Full 174 合规工具 / Compact 5 工具）</sub>
+  <sub>Win32 纯只读实时采集 · 引擎原生 <code>CCommandQueue</code> 合规发令 · 双模式 MCP（Full 179 合规工具 / Compact 5 工具）</sub>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/HOI4-1.19.5.0%20(Operation%20Postern)-2b3440?style=for-the-badge">
   <img src="https://img.shields.io/badge/Platform-Windows%20x64%20PE-3d6b4a?style=for-the-badge">
-  <img src="https://img.shields.io/badge/MCP-Full%20174%20%7C%20Compact%205-c8a04a?style=for-the-badge">
+  <img src="https://img.shields.io/badge/MCP-Full%20179%20%7C%20Compact%205-c8a04a?style=for-the-badge">
   <img src="https://img.shields.io/badge/Acceleration-Rust%20PyO3%20%2B%20Rayon-a85520?style=for-the-badge">
   <img src="https://img.shields.io/badge/License-MIT-3d6b4a?style=for-the-badge">
 </p>
@@ -32,18 +32,23 @@
 本项目通过 **Win32 `ReadProcessMemory` 零停表纯只读采集** 与 **游戏原生 `CCommandQueue` 玩家命令队列发令**，让大模型像真实玩家一样读取战局并发出合规指令：
 
 - **非作弊路径**：所有操作均构造游戏原生 `CCommand` 并通过引擎自身的 `CanExecute` 校验，禁用控制台与键鼠画面点击注入。
-- **双模式 MCP 服务端**：支持 **Full 模式（174 个细粒度合规工具，`hoi4_debug_*` 默认关闭）** 与 **Compact 5 工具极简模式（Schema < 1k tokens）**，零第三方 MCP SDK 依赖。
-- **可选 Rust 原生加速**：内置 `native/hoi4_fastmem`（PyO3 + Rayon 多核 Win32 内存扫描），缺失时自动无缝回落纯 Python/numpy 路径。
+- **双模式 MCP 服务端**：支持 **Full 模式（179 个细粒度合规工具，`hoi4_debug_*` 默认关闭）** 与 **Compact 5 工具极简模式（Schema < 1k tokens，含 72 项 Plan DSL 动作与 28 项按需深查主题）**，零第三方 MCP SDK 依赖。
+- **可选 Rust 原生加速**：内置 `native/hoi4_fastmem`（PyO3 + Rayon 多核 Win32 内存扫描与批量读取），缺失时自动无缝回落纯 Python/numpy 路径。
 
 ---
 
-## 2. 还没做的功能
+## 2. 近期核心能力与待细化项
 
-以下模块目前尚未实现或仅覆盖部分能力，欢迎 PR 补齐：
+### 已覆盖的进阶能力
+- **战区空间态势“睁眼”（纯只读）**：多连通域战区切分（含盟友借道与隔海本土锚点）、跨帧红/黄/绿泡胜负趋势、铁路与补给瓶颈诊断、目标空域掩护与闲置联队转场建议、包围切口与空防港口雷达（`hoi4_inspect(topic="front_topology")`）及战前窗口提醒。
+- **陆 / 空 / 海装备变体设计器**：基于 PE `1.19.5.0` 原生变体命令（`CCreate/Update/SetObsolete/RenameEquipmentVariantCommand`），内置科技自适应降级预设与自由模块定制，支持 `dry_run` 预览与产线联动。
+- **三层作战职责分离 & 跨海突击状态机**：单线程 `frontd` 统筹填线战斗计划与装甲矛头割包（`set_army_role` / `set_spearhead_task`），原生两栖登陆（`naval_invasion`）、空降与海狮联合突击状态机（`arm_paradrop_assault` / `arm_coastal_assault`，就绪同帧触发并强制停表），以及产线实时效率平滑换线与敌方装甲威胁预警。
+- **完整中后期机制**：情报机构（建机构、升级、招特工、特工任务、行动）、实验设施与特别工程（设施、科学家派驻、启动/中止/奖励选择）以及 **19 项通用多态外交动作**（`diplomatic_actions`）。
 
-- **情报机构**（创建、升级、特工招募与情报行动）
-- **实验设施**（特别工程项目 / 设施建设与科研）
-- **部分外交选项**（目前重点覆盖了宣战、造借口、贸易等核心路径，通用多态外交动作尚未全量封装）
+### 仍待细化的边缘项（欢迎 PR）
+- **跨海海运增援高层封装**（`CTransportUnitCommand` 偏移已定位，待补高层调用封装；当前夺港后可由前线订单自动海运）
+- **秘密行动名称到整型 token 的自动映射**（`create_operation` 当前需传入整型 `operation_id`）
+- **军工组织（MIO）细粒度政策加点**与部分 DLC 专属外交交互
 
 ---
 
@@ -56,19 +61,20 @@
                                   │ JSON-RPC 2.0 over stdio
 ┌─────────────────────────────────▼────────────────────────────────────┐
 │  clausewitz.py / mcp/server.py                                       │
-│    • Full 模式：174 个细粒度合规 hoi4_* 工具                          │
-│    • Compact 模式：5 工具 + turnengine（简报 / Plan DSL / 红点门禁）   │
+│    • Full 模式：179 个细粒度合规 hoi4_* 工具                          │
+│    • Compact 模式：5 工具 + turnengine（72 动作 / 28 深查 / 门禁）    │
 └──────────────────┬───────────────────────────────┬───────────────────┘
                    │ 纯只读观测                     │ 原生命令队列发令
 ┌──────────────────▼────────────────┐ ┌────────────▼───────────────────┐
 │  calling/ (核心调用层)             │ │  calling/cmdwin.py & winject   │
-│    • mem.py / fastmem.py (Rust)   │ │    • 原生 ctor + CanExecute    │
-│    • game.py / offsets_win.py     │ │    • fake_vtable 防跨堆释放     │
-│    • armyops_win / airops_win     │ │    • post_drained 回读核验      │
-│    • navalops_win / trade_win     │ │                                │
-│    • events_win / peacewin        │ │                                │
-│    • combat / movemicro / frontd  │ │                                │
-│    • macros / housekeep / reddots │ │                                │
+│    • mem.py / fastmem.py (Rust)   │ │    • W^X 双页隔离 + 精确版本闸  │
+│    • game.py / offsets_win.py     │ │    • 原生 ctor + CanExecute    │
+│    • front_topology / doctrine    │ │    • fake_vtable 防跨堆释放     │
+│    • designmeta / variant_win     │ │    • post_drained 回读核验      │
+│    • armyops_win / airops_win     │ │                                │
+│    • intel_win / projects_win     │ │                                │
+│    • paradrop_sm / divreserve     │ │                                │
+│    • macros / autopilot / reddots │ │                                │
 └──────────────────┬────────────────┘ └────────────┬───────────────────┘
                    │ ReadProcessMemory              │ CCommandQueue::Post
 ┌──────────────────▼───────────────────────────────▼───────────────────┐
@@ -77,8 +83,8 @@
 ```
 
 ### 已实现的兜底与工程护栏
-- **代码级运营兜底**：内置红点门禁（`reddots`）、`housekeep` 常规管家、`rebalance_production` 产能配平、`upgrade_template_preset` 换编挪厂联动与 `strategic_health` 战略体检，防止模型空转或摆烂。
-- **战斗计划与安全防崩**：支持原生 `CompletePlan` / `COrderNewFrontCommand`（`0xD57D90` 敌对连通区匹配）、单条/整军转守（`hoi4_execute_plan(executing=false)`）、按敌国隔离前线、`hoi4_move_divisions(spread=true)` 自动分散撤军、0 师空订单清理（防 `0xB2E62E` 崩溃）与跨堆释放防护（`fake_vtable`）。
+- **代码级运营兜底**：内置红点门禁（`reddots`，含和会强阻塞）、`Standing Orders v1` 自动驾驶阶段机（`autopilot`）、`housekeep` 常规管家、`rebalance_production` 产能配平与实时效率平滑换线、`upgrade_template_preset` 换编挪厂联动与 `strategic_health` 战略体检，防止模型空转或摆烂。
+- **战斗计划与安全防崩**：支持原生 `CompletePlan` / `COrderNewFrontCommand`（`0xD57D90` 敌对连通区匹配）、单条/整军转守（`hoi4_execute_plan(executing=false)`）、按敌国与集团军角色隔离前线、`hoi4_move_divisions(spread=true)` 自动分散撤军、0 师空订单清理（防 `0xB2E62E` 崩溃）、`winject` 双页 W^X 隔离与跨堆释放防护（`fake_vtable`）。
 
 ---
 
@@ -113,7 +119,7 @@ python clausewitz.py status
   ```powershell
   claude mcp add hoi4 -- python "D:\path\to\SiliconOKW\clausewitz.py" serve --compact
   ```
-- **Full 174 工具全量模式**（全部 `hoi4_debug_*` 调试/作弊工具默认禁用且隐藏；仅限本地逆向调试时可设 `HOI4_MCP_ALLOW_DEBUG=1`，而 `hoi4_debug_eval` 需同时显式设置 `HOI4_MCP_ALLOW_EVAL=1`）：
+- **Full 179 工具全量模式**（全部 `hoi4_debug_*` 调试/作弊工具默认禁用且隐藏；仅限本地逆向调试时可设 `HOI4_MCP_ALLOW_DEBUG=1`，而 `hoi4_debug_eval` 需同时显式设置 `HOI4_MCP_ALLOW_EVAL=1`）：
   ```powershell
   claude mcp add hoi4 -- python "D:\path\to\SiliconOKW\clausewitz.py" serve
   ```
@@ -152,10 +158,11 @@ powershell -File native/hoi4_fastmem/build_win.ps1
 
 ## 6. 离线回归测试
 
-在 Windows 环境下无需启动游戏即可运行离线回归测试（提交 PR 前建议先跑一遍；其中依赖本地编译产物 `hoi4_recalc.exe` 或首次运行缓存 `techids.pkl` 的两项需先完成对应初始化）：
+在 Windows 环境下无需启动游戏即可运行全量离线回归与偏移单一真源校验（提交 PR 前建议先跑一遍）：
 
 ```powershell
-python -c "import pathlib, subprocess, sys; ts=sorted(pathlib.Path('research/windows').glob('test_*.py')); rs=[(t.name, subprocess.run([sys.executable, str(t)]).returncode) for t in ts]; print(f'PASS {sum(r==0 for _,r in rs)}/{len(rs)}'); sys.exit(any(r!=0 for _,r in rs))"
+python tests/run_hermetic.py --with-legacy -q
+python research/windows/test_offsets_single_source.py
 ```
 
 ---
@@ -163,5 +170,5 @@ python -c "import pathlib, subprocess, sys; ts=sorted(pathlib.Path('research/win
 ## 7. 许可协议与免责声明
 
 - 本项目采用 [MIT License](LICENSE) 开源。欢迎通过 Issue 反馈 Bug 或特定版本偏移问题，欢迎 PR 补全尚未实现的功能模块。
-- **安全说明**：MCP 服务端默认关闭全部 `hoi4_debug_*` 调试工具（`hoi4_debug_eval` 需显式双重环境变量解锁）；仓库中附带的 `.pkl` 缓存均为基于本地游戏文件生成的离线索引，如有安全顾虑可直接删除并由脚本从你自己的游戏安装目录重建。
+- **安全说明**：MCP 服务端默认关闭全部 `hoi4_debug_*` 调试工具（`hoi4_debug_eval` 需显式双重环境变量解锁）；仓库中不含任何 `.pkl` 文件，离线索引均以纯 JSON / JSON.GZ 形式存储（支持 `HOI4_NO_PICKLE=1` 全局禁 pickle）。
 - **免责声明**：本项目仅用于**单机模式下的 AI 自动化研究与技术交流**，不包含《钢铁雄心 IV》游戏本体、DLC 解锁工具或任何受版权保护的游戏原始资源；严禁用于多人联机作弊或任何违反游戏服务条款的用途。使用本项目涉及进程内存读写，请提前备份存档并自行承担相应风险。
