@@ -553,9 +553,27 @@ def _other_neighbor_borders(owners, adj, ptype, me_tag, target_tag, ignore_tags=
     return out
 
 
+_MOBILE_ARMOR_KEYS = (
+    "panzer", "armor", "tank", "motor", "mechan", "mech", "schnelle",
+    "坦克", "装甲", "反坦克", "自行", "摩步", "摩托", "机械",
+)
+
+
+def _is_mobile_or_armor_division(g, d):
+    """纯只读判断单个师是否属于装甲/摩步/机步机动模板，防止被抽去后方枢纽死蹲坑。"""
+    try:
+        import divreserve as _dr
+        tmpl = g.p.u64(int(d) + _dr.CDIV_TEMPLATE)
+        tname = str(_dr.template_name(g, tmpl) or "").lower()
+        return any(k in tname for k in _MOBILE_ARMOR_KEYS)
+    except Exception:
+        return False
+
+
 def deploy_to_border(g, target_tag, orders_group=None, include_unassigned=True, tag=None,
                      protect_borders=None, min_other_garrison=0,
-                     max_divisions=None, reserve_divisions=0):
+                     max_divisions=None, reserve_divisions=0,
+                     fill_reserve_hubs=True):
     """One-click: assemble unassigned divisions, then spread them EVENLY over every
     border province facing `target_tag`, while never stripping another directive's
     garrison or active wartime fronts.
@@ -700,16 +718,22 @@ def deploy_to_border(g, target_tag, orders_group=None, include_unassigned=True, 
         # Even spread: every division goes to the least-covered reachable tile.
         errbuf = _alloc_errbuf_fn(g)
         # Run 7: fill the second-line reserve belt FIRST (2 divisions per hub,
-        # Berlin included), then spread the rest over the first line. Deploying
-        # everything onto the border is how Berlin ended up with 0 divisions.
+        # Berlin included), then spread the rest over the first line.
+        # 2026-12-05 (装甲军防蹲坑根治):
+        #   1) 允许调用方传 fill_reserve_hubs=False（如 plan_front_allocation 已单列预备队时）关闭抽调；
+        #   2) 即使开启，严禁把装甲/摩步/机步师拉进后方枢纽死蹲坑（防孤立被包），仅使用普通步兵师填枢纽！
         hub_list = []
-        try:
-            hub_list = [int(h) for h in (_front_state_fn(g, target_tag).get("reserve_hubs") or ())]
-        except Exception:
-            hub_list = []
+        if fill_reserve_hubs:
+            try:
+                hub_list = [int(h) for h in (_front_state_fn(g, target_tag).get("reserve_hubs") or ())]
+            except Exception:
+                hub_list = []
         hub_cov = Counter()
         rest = []
         for d, src in movable:
+            if (not fill_reserve_hubs) or (not hub_list) or _is_mobile_or_armor_division(g, d):
+                rest.append((d, src))
+                continue
             need_hub = [h for h in hub_list if hub_cov[h] < 2]
             if not need_hub:
                 rest.append((d, src))
@@ -935,6 +959,17 @@ def deploy_to_border(g, target_tag, orders_group=None, include_unassigned=True, 
         )
 
     deployed = sum(1 for r in rows if r["ok"])
+    already_on_border = sum(1 for r in rows if r["ok"] and r.get("note") == "already on the border")
+    dispatched_hubs = sum(1 for r in rows if r["ok"] and r.get("role") == "reserve_hub")
+    dispatched_border = max(0, deployed - already_on_border - dispatched_hubs)
+    status_note = (
+        "already_on_border=%d, in_transit_to_border=%d, in_transit_to_hubs=%d -- "
+        "divisions_deployed includes newly issued move orders still marching in transit; "
+        "front-line headcount will not thicken until divisions physically arrive"
+        % (already_on_border, dispatched_border, dispatched_hubs)
+        if (dispatched_border > 0 or dispatched_hubs > 0)
+        else "all %d divisions are already physically on the %s border" % (already_on_border, target_tag)
+    )
     out = {
         "ok": deployed > 0,
         "target_tag": target_tag,
@@ -943,9 +978,15 @@ def deploy_to_border(g, target_tag, orders_group=None, include_unassigned=True, 
         "per_province": dict(cov),
         "reserve_hubs": hub_list,
         "reserve_hub_garrison": dict(hub_cov),
+        "fill_reserve_hubs": bool(fill_reserve_hubs),
         "divisions_ordered": len(rows),
         "divisions_deployed": deployed,
+        "divisions_already_on_border": already_on_border,
+        "divisions_dispatched_to_border": dispatched_border,
+        "divisions_dispatched_to_hubs": dispatched_hubs,
+        "deployment_status_note": status_note,
         "divisions_refused": len(rows) - deployed,
+        "exempt_protected_divisions": len(_para),
         "held_in_reserve": held_back,
         "held_in_reserve_summary": held_in_reserve_summary,
         "supply_allotment": allot,

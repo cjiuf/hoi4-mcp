@@ -1308,18 +1308,48 @@ class HousekeepMixin:
                 battle = {"ok": True, "skipped": "all_armies_already_have_front_orders"}
             else:
                 enemy = None
+                enemies_checked = []
                 for d in (movemicro._load_front_state().get("directives") or {}).values():
                     enemy = (d or {}).get("enemy_tag")
                     if enemy:
                         break
                 if not enemy:
                     ws = self.wartime_status()
-                    enemy = (ws.get("enemies") or [None])[0]
+                    enemies_checked = [str(e).upper() for e in (ws.get("enemies") or ()) if e]
+                    # 2026-12-05 (T6 根治): 绝不再盲取 enemies[0]（例如隔海无接壤的 AST）硬撞
+                    # activate_army_battleplans 导致整步 housekeep 报错 failed！
+                    # 遍历所有交战国，优先选实际存在陆地前线且接壤省数最多的敌国；
+                    # 若全部交战国均无直接陆地接壤，诚实跳过并保持 ok=True。
+                    best_border_n = 0
+                    probed_ok = 0
+                    try:
+                        import armyops_win as _aw_sel
+                        for _ec in enemies_checked:
+                            try:
+                                _segs = _aw_sel.fronts_towards(self, _ec, tag)
+                                probed_ok += 1
+                                _bn = sum(len(s.get("border_provinces") or ()) for s in (_segs or ()))
+                            except Exception:
+                                continue
+                            if _bn > best_border_n:
+                                best_border_n = _bn
+                                enemy = _ec
+                        if probed_ok == 0 and enemies_checked:
+                            # 离线 mock 等无法探测前线的环境，保持兼容回退到首个敌国
+                            enemy = enemies_checked[0]
+                    except Exception:
+                        enemy = enemies_checked[0] if enemies_checked else None
                 if enemy:
                     if free_armies:
                         battle = self.activate_army_battleplans(enemy, tag, armies=free_armies)
                     else:
                         battle = self.activate_army_battleplans(enemy, tag)
+                elif enemies_checked:
+                    battle = {
+                        "ok": True,
+                        "skipped": "no_land_border_with_any_enemy",
+                        "enemies_checked": enemies_checked[:12],
+                    }
         except Exception as e:
             battle = {"ok": False, "error": str(e)}
         # 2026-11-23 (复测 8 B-14): 若 battleplans 被触发且返回 ok=False（例如前线被丢弃），

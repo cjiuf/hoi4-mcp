@@ -421,7 +421,8 @@ class TestP0FrontTopologyAndMilestones(unittest.TestCase):
         self.assertEqual(by_st[101]["cause"], "hub_cut")
         self.assertEqual(by_st[102]["cause"], "no_nearby_hub")
         self.assertEqual(by_st[103]["cause"], "low_rail_level")
-        self.assertIn("rail_way", by_st[103]["suggested_action"])
+        self.assertNotIn("rail_way", by_st[103]["suggested_action"])
+        self.assertIn("supply_node", by_st[103]["suggested_action"])
         self.assertEqual(by_st[104]["cause"], "overstacked")
         self.assertIn("105", by_st[104]["suggested_action"])  # 指向健康安全州 105
 

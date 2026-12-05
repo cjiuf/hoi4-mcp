@@ -1035,6 +1035,15 @@ def plan_front_allocation(
         my_divs = int((g.divisions(me, limit=1) or {}).get("count") or 0)
     except Exception:
         my_divs = 0
+    # 2026-12-05 (装甲军防抽空): 扣除在 divreserve 中锁定为 spearhead/manual 的受保护集团军师，
+    # 避免把机动装甲师错算成可填线兵力导致常规战线虚胖抽空。
+    protected_divs = 0
+    try:
+        import divreserve as _dr_pf
+        protected_divs = len(_dr_pf.protected_division_ptrs(g, tag=me) or {})
+    except Exception:
+        protected_divs = 0
+    line_pool_divs = max(0, my_divs - min(my_divs, protected_divs))
 
     # 收集目标国 + 全部陆路接壤潜在参战国
     primary_bd = _dip.divisions_on_border(g, tgt, me_tag=me)
@@ -1070,10 +1079,13 @@ def plan_front_allocation(
             "reasons": cb.get("reasons") or [],
         })
 
-    # 本土战略预备队配额
+    # 本土战略预备队配额（仅基于可调度的常规填线师池 line_pool_divs 计算）
     r_ratio = max(0.05, min(0.35, float(reserve_ratio)))
-    reserve_target = min(my_divs // 3, max(int(min_reserve), int(round(my_divs * r_ratio)))) if my_divs >= 6 else 0
-    usable = max(0, my_divs - reserve_target)
+    reserve_target = (
+        min(line_pool_divs // 3, max(int(min_reserve), int(round(line_pool_divs * r_ratio))))
+        if line_pool_divs >= 6 else 0
+    )
+    usable = max(0, line_pool_divs - reserve_target)
 
     sec_need_total = sum(f["recommended_divisions"] for f in sec_fronts)
     # 主攻方向推荐：不超过真实补给上限，且优先保证 >= 每省 2 师（上限取 floor(primary_cap)）
@@ -1087,15 +1099,21 @@ def plan_front_allocation(
 
     # 汇总最低需求与战力评估
     min_total_required = reserve_target + sec_need_total + min(primary_cap_int, max(primary_provs, 4))
-    shortfall = max(0, min_total_required - my_divs)
+    shortfall = max(0, min_total_required - line_pool_divs)
 
     total_enemy = int(diplo.get("total_enemy_divisions_est") or 0)
+    try:
+        tgt_divs_cnt = int((g.divisions(tgt, limit=1) or {}).get("count") or 0)
+    except Exception:
+        tgt_divs_cnt = 0
     if total_enemy <= 0:
-        try:
-            total_enemy = int((g.divisions(tgt, limit=1) or {}).get("count") or 0)
-        except Exception:
-            total_enemy = 0
+        total_enemy = tgt_divs_cnt
+    # 局部陆路接壤敌军规模（目标国 + 实际陆地接壤的次要敌国，排除跨洋未接壤联军噪音）
+    local_enemy = tgt_divs_cnt + sum(int(f.get("enemy_divisions") or 0) for f in sec_fronts)
+    if local_enemy <= 0:
+        local_enemy = total_enemy
     force_ratio = round(my_divs / float(max(1, total_enemy)), 2) if total_enemy > 0 else None
+    local_force_ratio = round(my_divs / float(max(1, local_enemy)), 2) if local_enemy > 0 else None
 
     raw_blockers = list(diplo.get("diplomatic_blockers") or [])
     # 2026-11-26 (B2 根治): 已处于交战态（already at war）不是部署阻断，
@@ -1115,15 +1133,22 @@ def plan_front_allocation(
         blockers.append("no land border with %s" % tgt)
     if shortfall > 0:
         warnings.append(
-            "兵力缺口 %d 师：当前 %d 师，但多线最低守备(%d) + 主攻(%d) + 本土预备队(%d) 至少需 %d 师"
-            % (shortfall, my_divs, sec_need_total, min(primary_cap_int, max(primary_provs, 4)),
-               reserve_target, min_total_required)
+            "兵力缺口 %d 师：可用填线师 %d（总 %d - 锁定 %d），多线最低守备(%d) + 主攻(%d) + 本土预备队(%d) 至少需 %d 师"
+            % (shortfall, line_pool_divs, my_divs, protected_divs, sec_need_total,
+               min(primary_cap_int, max(primary_provs, 4)), reserve_target, min_total_required)
         )
     if force_ratio is not None and force_ratio < 0.45 and total_enemy >= 60:
-        warnings.append(
-            "战力严重悬殊：%s %d 师 vs 联军合计 %d 师（比值 %.2f），盲目宣战大概率溃败"
-            % (me, my_divs, total_enemy, force_ratio)
-        )
+        if already_at_war:
+            warnings.append(
+                "战中全局兵力显著劣势：%s %d 师 vs 联军合计 %d 师（全局比 %.2f / 接壤局部比 %s），"
+                "已允许战中调兵救急但请优先固守关键战线"
+                % (me, my_divs, total_enemy, force_ratio, local_force_ratio)
+            )
+        else:
+            warnings.append(
+                "战力严重悬殊：%s %d 师 vs 联军合计 %d 师（比值 %.2f），盲目宣战大概率溃败"
+                % (me, my_divs, total_enemy, force_ratio)
+            )
     for sf in sec_fronts:
         if sf["current_divisions_on_border"] < sf["recommended_divisions"]:
             warnings.append(
@@ -1131,7 +1156,14 @@ def plan_front_allocation(
                 % (sf["tag"], sf["current_divisions_on_border"], sf["recommended_divisions"], sf["supply_capacity"])
             )
 
-    if blockers or (force_ratio is not None and force_ratio < 0.45 and total_enemy >= 60) or shortfall > max(6, my_divs * 0.25):
+    # 2026-12-05 (T3 根治): 已处于交战态（already_at_war=True）且无硬阻塞 blockers 时，
+    # 调兵救火绝不应再被全球 27 国联军总数卡成 suicidal 拒绝执行；降级为 risky 放行部署并保留警告。
+    if blockers:
+        verdict = "suicidal"
+    elif (not already_at_war) and (
+        (force_ratio is not None and force_ratio < 0.45 and total_enemy >= 60)
+        or shortfall > max(6, line_pool_divs * 0.25)
+    ):
         verdict = "suicidal"
     elif shortfall > 0 or (force_ratio is not None and force_ratio < 0.75) or any(
         sf["current_divisions_on_border"] < sf["recommended_divisions"] for sf in sec_fronts
@@ -1175,11 +1207,15 @@ def plan_front_allocation(
         ),
         "verdict": verdict,
         "my_divisions": my_divs,
+        "protected_divisions": protected_divs,
+        "line_pool_divisions": line_pool_divs,
         "total_enemy_divisions_est": total_enemy,
+        "local_enemy_divisions_est": local_enemy,
         "force_ratio": force_ratio,
+        "local_force_ratio": local_force_ratio,
         "shortfall_divisions": shortfall,
         "reserve_divisions": total_reserve,
-        "reserve_ratio_actual": round(total_reserve / float(max(1, my_divs)), 2),
+        "reserve_ratio_actual": round(total_reserve / float(max(1, line_pool_divs)), 2),
         "fronts": fronts,
         "co_belligerents": diplo.get("co_belligerents") or [],
         "guaranteed_by": diplo.get("guaranteed_by") or [],
@@ -1212,14 +1248,25 @@ def plan_front_allocation(
                     min_other_garrison=2 if any(sf["is_major"] for sf in sec_fronts) else 1,
                     max_divisions=primary_alloc,
                     reserve_divisions=total_reserve,
+                    fill_reserve_hubs=False,
                 )
             except TypeError:
-                dep_res = g.deploy_to_border(
-                    tgt,
-                    tag=me,
-                    protect_borders=protect_tags,
-                    min_other_garrison=2 if any(sf["is_major"] for sf in sec_fronts) else 1,
-                )
+                try:
+                    dep_res = g.deploy_to_border(
+                        tgt,
+                        tag=me,
+                        protect_borders=protect_tags,
+                        min_other_garrison=2 if any(sf["is_major"] for sf in sec_fronts) else 1,
+                        max_divisions=primary_alloc,
+                        reserve_divisions=total_reserve,
+                    )
+                except TypeError:
+                    dep_res = g.deploy_to_border(
+                        tgt,
+                        tag=me,
+                        protect_borders=protect_tags,
+                        min_other_garrison=2 if any(sf["is_major"] for sf in sec_fronts) else 1,
+                    )
         except Exception as e:
             dep_res = {"ok": False, "error": repr(e)}
         out["executed"] = True

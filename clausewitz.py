@@ -24,9 +24,21 @@ sys.path.insert(0, CALLING)
 
 
 def cmd_serve(args):
-    cmd = [sys.executable, os.path.join(MCP, "server.py")]
+    # 2026-12-05 (T8 根治): Windows 上 os.execv 会 spawn 子进程并立刻退出父进程，
+    # 导致 MCP 客户端 stdio 管道断开、initialize 握手 30s 超时挂死。
+    # 在 Windows 下改为进程内直接启动 mcp/server.py，保持同 PID 透传 stdin/stdout。
+    server_py = os.path.join(MCP, "server.py")
+    argv_srv = [server_py]
     if getattr(args, "compact", False):
-        cmd.append("--profile=compact")
+        argv_srv.append("--profile=compact")
+    if sys.platform == "win32":
+        if MCP not in sys.path:
+            sys.path.insert(0, MCP)
+        sys.argv = argv_srv
+        import server as _mcp_server
+        _mcp_server.main()
+        return 0
+    cmd = [sys.executable] + argv_srv
     os.execv(sys.executable, cmd)
 
 

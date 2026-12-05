@@ -2501,6 +2501,16 @@ def acknowledge_wakeup(g, tag=None, reason=None, extend_max_days=False):
         # 2026-11-26 (P1-5): 若本次唤醒含弱编提醒，签收后同步静默该提醒，避免下一 tick 立即复醒
         if any("weak_infantry_template" in str(x) for x in (st.get("last_wake_trigger") or ())):
             st["weak_template_warned"] = True
+        # 2026-12-05 (T10): 若本次唤醒含战线失地熔断 FRONT_COLLAPSE，签收后以当前实控省数重锚基线
+        if any("FRONT_COLLAPSE" in str(x) for x in (st.get("last_wake_trigger") or ())):
+            try:
+                import reddots as _rd_ack
+                _cur_land = _rd_ack._read_controlled_land_count(g, my_tag)
+                if _cur_land is not None and d.get("raw") is not None:
+                    st["territory_ring"] = [[int(d["raw"]) // 24, int(d["raw"]), int(_cur_land)]]
+                    synced_baselines["territory_provinces"] = int(_cur_land)
+            except Exception:
+                pass
         st["last_wake_trigger"] = None
         if reason:
             jdet = {"reason": str(reason)[:200], "extend_max_days": extended}
@@ -2772,6 +2782,35 @@ def check_kernel_floor(g, st, ctx=None, prev_snap=None, cur_snap=None):
                 triggers.append({"floor": "war_or_peace", "detail": "WAR ended: %s" % ", ".join(sorted(end_war))})
         if cur_snap.get("peace_open") and not prev_snap.get("peace_open"):
             triggers.append({"floor": "war_or_peace", "detail": "peace conference opened"})
+
+    # 2b) 2026-12-05 (T10): 战时大规模失地熔断（不可关闭，归属 war_or_peace 内核底线）
+    if ctx.get("at_war") and ctx.get("date_raw") is not None:
+        try:
+            import reddots as _rd_fc
+            _fc = _rd_fc._check_territory_loss(
+                g,
+                tag=ctx["tag"],
+                date_raw=ctx.get("date_raw"),
+                ring=st.setdefault("territory_ring", []),
+            )
+            if _fc and _fc.get("triggered"):
+                triggers.append({
+                    "floor": "war_or_peace",
+                    "detail": (
+                        "FRONT_COLLAPSE: lost %d prov(s) in %dd (step -%d, now %d controlled provs) "
+                        "-- inspect front_topology immediately before resuming"
+                        % (
+                            int(_fc["loss_7d"]),
+                            int(_fc["window_days"]),
+                            int(_fc["step_loss"]),
+                            int(_fc["current_provs"]),
+                        )
+                    ),
+                })
+        except Exception:
+            pass
+    elif not ctx.get("at_war"):
+        st.setdefault("territory_ring", []).clear()
 
     # 3) 待决分歧事件（遵循 event_handling 策略，但任何 decisive 事件不可绕过）
     ev_strat = ((st_cfg.get("events") or {}).get("strategy") or {}).get("strategy", "auto_trivial")
@@ -4280,6 +4319,8 @@ def _tick_divisions(g, st, st_cfg, ctx, dry_run=False):
             except Exception:
                 groups = []
             # 优先匹配同角色未满编非伞兵集团军；default 角色兼容未标记集团军
+            # 2026-12-05 (装甲军隔离加固): 严格尊重 divreserve.is_protected_army (spearhead / manual / 伞兵军)，
+            # 绝不把未编组普通步兵师塞进受保护装甲/手动集团军污染编制！
             cand_groups = []
             for grp in groups:
                 if grp.get("is_army_group"):
@@ -4288,6 +4329,13 @@ def _tick_divisions(g, st, st_cfg, ctx, dry_run=False):
                 if not (0 < cnt < max_per_army):
                     continue
                 gptr = str(grp.get("ptr") or "")
+                try:
+                    import divreserve as _dr_ap
+                    og_chk = _parse_ptr(gptr)
+                    if _dr_ap.is_protected_army(g, og_chk, ctx["tag"])[0]:
+                        continue
+                except Exception:
+                    pass
                 g_role = army_roles.get(gptr) or str(grp.get("role") or "default")
                 if role != "default" and g_role != role:
                     continue

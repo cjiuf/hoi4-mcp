@@ -122,6 +122,9 @@ CO_DEPLOYMENT_STATUS = 0xF70     # CDeploymentStatus*
 # of each candidate array to CMilitaryDeploymentConveyor.
 CO_DEPLOYMENT_CONVEYORS = 0x48
 CO_DEPLOYMENT_QUEUE = 0x60
+# 2026-12-05 (T5 根治): CDeploymentStatus+0x20 为本国已解锁且带本国科技加成的
+# CPdxArray<CSubUnitDefinition*>（活档 0 注入跨国实证 GER 149/149 + SOV 355/355 全命中）
+CO_DEPLOYMENT_SUBUNITS = 0x20
 CO_REINFORCEMENT_STATUS = 0xF78
 CO_ARMY_UPGRADES_STATUS = 0xF80
 CO_DIPLOMACY_STATUS = 0xF88      # CDiplomacyStatus*

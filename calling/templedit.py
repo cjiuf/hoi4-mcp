@@ -38,7 +38,9 @@ VT_UPDATE_TEMPLATE = 0x2A26E38
 UPDATE_TEMPLATE_SIZE = 0x2B0
 CANEXEC_UPDATE_TEMPLATE = 0x1C2DD90
 PE_DATA_OFF = 0x28          # embedded CDivisionTemplateData inside the command
-PE_DATA_SPAN = 0x230        # bytes to shallow-copy from the live template
+# 2026-12-05 (T5 加固): 反汇编 0xBF18E0 实证其赋值读至 [src+0x244]，原 0x230 短了 0x18 字节；
+# 扩至 0x248 刚好紧接 +0x270 (0x28+0x248=0x270) 模板句柄之前，不越界。
+PE_DATA_SPAN = 0x248        # bytes to shallow-copy from the live template
 PE_LINE_OBJ = PE_DATA_OFF + 0x48
 PE_SUPP_OBJ = PE_DATA_OFF + 0x68
 PE_LIVE_LINE = 0x68         # live template: {data, cap, size} of the line array
@@ -106,11 +108,13 @@ def subunit_name(p, entry):
 import session_state as _SS
 
 _LIVE_POOL = {"pid": None, "by_name": {}}
+_COUNTRY_POOL = {}  # (pid, tag_upper) -> {subunit_key: CSubUnitDefinition*}
 
 
 def _clear_live_pool():
     _LIVE_POOL["pid"] = None
     _LIVE_POOL["by_name"] = {}
+    _COUNTRY_POOL.clear()
 
 
 _SS.register_cache("templedit._LIVE_POOL", _clear_live_pool)
@@ -282,6 +286,69 @@ def live_pool(g, max_span=0x10000000):
     return dict(found)
 
 
+def country_subunit_pool(g, tag=None):
+    """O(1) 读取当前国家已解锁且带本国科技加成的权威 CSubUnitDefinition* 池。
+
+    2026-12-05 (T5 根治):
+      HOI4 堆内每个国家各持一份独立带科技加成的 CSubUnitDefinition 实例（如活档内存在
+      8 份 armored_engineer）。旧版 live_pool() 低地址全堆扫描拿到的往往是静态原型或别国
+      指针（字段与本国模板不同），导致新增支援连失败或回读不匹配。
+      实机跨国 0 注入实证（GER 149/149 + SOV 355/355 全命中）：
+        CCountry + CO_DEPLOYMENT_STATUS (0xF70) -> CDeploymentStatus + CO_DEPLOYMENT_SUBUNITS (0x20)
+      即为本国已解锁兵种的唯一权威 CPdxArray<CSubUnitDefinition*>。
+      离线 mock 或无法读取该指针链时返回 None，由调用方平滑回落至 live_pool(g)。
+    """
+    _SS.sync(g)
+    p = getattr(g, "p", None)
+    if p is None or not hasattr(g, "_c"):
+        return None
+    try:
+        co = g._c(tag)
+        tag_u = str(getattr(co, "tag", None) or tag or "PLAYER").upper()
+    except Exception:
+        return None
+    pid = getattr(p, "pid", None)
+    cache_key = (pid, tag_u)
+    cached = _COUNTRY_POOL.get(cache_key)
+    if cached:
+        k0 = next(iter(cached))
+        try:
+            if subunit_name(p, cached[k0]) == k0:
+                return dict(cached)
+        except Exception:
+            pass
+    try:
+        import offsets as O
+        dep_off = getattr(O, "CO_DEPLOYMENT_STATUS", 0xF70)
+        sub_off = getattr(O, "CO_DEPLOYMENT_SUBUNITS", 0x20)
+        dep = p.u64(co.ptr + dep_off)
+        if not (dep and dep > 0x10000):
+            return None
+        data, cap, size = struct.unpack("<Qii", p.read(dep + sub_off, 16))
+        if not (data > 0x10000 and 0 < size <= cap <= 2048):
+            return None
+        raw = p.read(data, size * 8)
+        ptrs = struct.unpack("<%dQ" % size, raw)
+        valid_ptrs = [sp for sp in ptrs if sp > 0x10000]
+        if not valid_ptrs:
+            return None
+        import sys as _sys
+        if _sys.platform == "win32":
+            names = _batch_subunit_names_win(p, valid_ptrs)
+        else:
+            names = [subunit_name(p, sp) for sp in valid_ptrs]
+        out = {}
+        for sp, nm in zip(valid_ptrs, names):
+            if _is_valid_subunit_key(nm) and nm not in out:
+                out[nm] = sp
+        if len(out) >= 10:
+            _COUNTRY_POOL[cache_key] = dict(out)
+            return out
+    except Exception:
+        return None
+    return None
+
+
 def template_arrays(g, tmpl_ptr):
     p = g.p
     out = {}
@@ -307,31 +374,51 @@ def _pe_template_arrays(g, t):
     p = g.p
     out = {}
     for label, off in (("line", PE_LIVE_LINE), ("support", PE_LIVE_SUPP)):
+        dims = (0, 0)
+        try:
+            dims = struct.unpack("<HH", p.read(t + off - 8, 4))
+        except Exception:
+            dims = (5, 5) if label == "line" else (1, 5)
         data, cap, size = struct.unpack("<Qii", p.read(t + off, 16))
         if not (data > 0x10000 and 0 <= size <= 60):
             raise ValueError("template %#x has a bad %s array (%#x/%d/%d)"
                              % (t, label, data, cap, size))
         ptrs = [p.u64(data + 8 * k) for k in range(size)]
-        out[label] = {"data": data, "cap": cap, "size": size,
+        out[label] = {"data": data, "cap": cap, "size": size, "dims": dims,
                       "ptrs": ptrs, "names": [subunit_name(p, e) for e in ptrs]}
     return out
 
 
-def _pe_plan(g, arr, counts, label):
+def _pe_plan(g, arr, counts, label, tag=None):
     """Delta-edit one array: return (new_slot_pointers, info) or (None, error).
 
     Semantics: each name in `counts` is adjusted to that many battalions;
-    names NOT listed are left alone. Extra battalions go into the grid's
-    empty TNullObject columns first (cheapest in army XP), removing one turns
-    it back into an empty column. If all columns are full, slots are appended.
+    names NOT listed are left alone.
+    2026-12-05 (T5 根治):
+      1. 优先查本国权威池 `country_subunit_pool(g, tag=tag)`（CDeploymentStatus+0x20），
+         绝不把静态原型/别国 CSubUnitDefinition* 或未研发兵种塞进模板命令；
+      2. 先执行全部删除 (w < cur) 再执行全部新增 (w > cur)，支持满 5 槽支援连单步替换
+         （例如 `{"anti_tank": 0, "armored_engineer": 1}`）；
+      3. `support` 为 1x5 紧凑数组（实机不含 TNullObject 空列，`null_ptr == 0`），
+         删除支援连时直接从数组移除对应元素而非报 "template has no empty column"，
+         新增后强制校验非空支援连总数 <= 网格容量（默认 5）。
     """
     if not counts:
         return None, None                       # "not requested": keep as-is
-    p = g.p
+    pool_source = "country_deployment_pool"
+    country_pool = None
     try:
-        pool = live_pool(g)
+        country_pool = country_subunit_pool(g, tag=tag)
     except Exception:
-        pool = {}
+        country_pool = None
+    if country_pool is not None:
+        pool = country_pool
+    else:
+        pool_source = "heap_live_pool"
+        try:
+            pool = live_pool(g)
+        except Exception:
+            pool = {}
     by_name = {}
     for e, nm in zip(arr["ptrs"], arr["names"]):
         if nm:
@@ -357,28 +444,72 @@ def _pe_plan(g, arr, counts, label):
 
     slots = list(arr["ptrs"])
     names = list(arr["names"])
+
+    # 先执行全部删除，释放槽位后再执行新增，支持满 5 槽单步替换支援连
+    removals = []
+    additions = []
     for nm, w in want.items():
-        ptr = by_name.get(nm) or pool.get(nm)
-        if not ptr:
-            return None, "no subunit named %r (not in template, not in live pool)" % nm
+        cur_n = sum(1 for n in names if n == nm)
+        if w < cur_n:
+            removals.append((nm, w))
+        elif w > cur_n:
+            additions.append((nm, w))
+
+    for nm, w in removals:
         cur = [i for i, n in enumerate(names) if n == nm]
-        if w < len(cur):
-            if not null_ptr and w < len(cur):
+        to_drop = cur[w:]
+        if label == "support" and not null_ptr:
+            # support 为 1x5 紧凑数组，不含 TNullObject 占位符：按逆序直接移除
+            for i in reversed(to_drop):
+                slots.pop(i)
+                names.pop(i)
+        else:
+            if not null_ptr:
                 return None, "cannot remove %r: template has no empty column" % nm
-            for i in cur[w:]:
+            for i in to_drop:
                 slots[i] = null_ptr
                 names[i] = ""
-        elif w > len(cur):
-            need = w - len(cur)
-            free = [i for i, n in enumerate(names) if not n]
-            for i in free[:need]:
-                slots[i] = ptr
-                names[i] = nm
-            if need > len(free):
-                slots.extend([ptr] * (need - len(free)))
-                names.extend([nm] * (need - len(free)))
+
+    # 计算支援连网格最大容量（默认 1x5 = 5）
+    max_supp_slots = 5
+    if label == "support":
+        dims = arr.get("dims")
+        if isinstance(dims, (list, tuple)) and len(dims) == 2:
+            cap_grid = int(dims[0] or 0) * int(dims[1] or 0)
+            if 1 <= cap_grid <= 10:
+                max_supp_slots = cap_grid
+
+    for nm, w in additions:
+        ptr = by_name.get(nm) or pool.get(nm)
+        if not ptr:
+            if country_pool is not None:
+                return None, (
+                    "subunit %r is not unlocked by %s (or unknown subunit; "
+                    "not in CDeploymentStatus+0x20 unlocked pool of %d subunits)"
+                    % (nm, tag or "player", len(country_pool))
+                )
+            return None, "no subunit named %r (not in template, not in live pool)" % nm
+        cur = [i for i, n in enumerate(names) if n == nm]
+        need = w - len(cur)
+        if need <= 0:
+            continue
+        if label == "support":
+            non_empty = sum(1 for n in names if n)
+            if non_empty + need > max_supp_slots:
+                return None, (
+                    "support company slots full (%d/%d, cannot add %d %r): "
+                    "remove an existing support company first (e.g. pass '<existing>': 0 in the same edit)"
+                    % (non_empty, max_supp_slots, need, nm)
+                )
+        free = [i for i, n in enumerate(names) if not n]
+        for i in free[:need]:
+            slots[i] = ptr
+            names[i] = nm
+        if need > len(free):
+            slots.extend([ptr] * (need - len(free)))
+            names.extend([nm] * (need - len(free)))
     info = {"before": arr["names"], "after": names, "size": len(slots),
-            "before_size": arr["size"], "counts": want}
+            "before_size": arr["size"], "counts": want, "pool_source": pool_source}
     return slots, info
 
 
@@ -449,9 +580,17 @@ def _pe_edit_template(g, template_ptr, line_counts, dry_run, support_counts, tag
         return {"ok": False, "error":
                 "pointer %#x is not a CReferencedDivisionTemplate (vptr %#x)"
                 % (t, p.u64(t))}
-    tag_id = int(g._c(tag).tag_id) if tag else int(g.player().tag_id)
+    tag_obj = g._c(tag) if tag else g.player()
+    tag_id = int(tag_obj.tag_id)
+    tag_str = str(getattr(tag_obj, "tag", None) or tag or "PLAYER").upper()
     arrs = _pe_template_arrays(g, t)
-    line_slots, line_info = _pe_plan(g, arrs["line"], line_counts, "line")
+    def _call_plan(arr_obj, cnts, lbl):
+        try:
+            return _pe_plan(g, arr_obj, cnts, lbl, tag=tag_str)
+        except TypeError:
+            return _pe_plan(g, arr_obj, cnts, lbl)
+
+    line_slots, line_info = _call_plan(arrs["line"], line_counts, "line")
     # 2026-11-23 (复测 10 B-6 根治): _pe_plan 失败时返回 (None, "error msg")！
     # 旧代码错写成 `if line_info is None` / `if supp_info is None`，导致传入不存在的
     # 支援连时错误字符串被当成正常 info 放行、跳过修改且最后仍报 ok: True + posted: 1！
@@ -459,7 +598,7 @@ def _pe_edit_template(g, template_ptr, line_counts, dry_run, support_counts, tag
         return {"ok": False, "applied": False,
                 "error": str(line_info or line_slots or "invalid line plan"),
                 "stage": "line"}
-    supp_slots, supp_info = _pe_plan(g, arrs["support"], support_counts, "support")
+    supp_slots, supp_info = _call_plan(arrs["support"], support_counts, "support")
     if support_counts and (supp_slots is None or not isinstance(supp_info, dict)):
         return {"ok": False, "applied": False,
                 "error": str(supp_info or supp_slots or "invalid support plan"),
@@ -505,20 +644,33 @@ def _pe_edit_template(g, template_ptr, line_counts, dry_run, support_counts, tag
     # 2026-11-18: compare COMPACTED slot lists (without compacting, a straight
     # list comparison reported ok:false on a perfectly good edit).
     # 2026-11-23 (B-6): 同时核验 line 与 support 两份数组，绝不只检查 line 漏掉 support！
+    from collections import Counter as _Counter
+
     def _compact(names):
         return [n for n in names if n]
 
     want_line = _compact(line_info["after"] if isinstance(line_info, dict) else arrs["line"]["names"])
     want_supp = _compact(supp_info["after"] if isinstance(supp_info, dict) else arrs["support"]["names"])
-    line_match = (_compact(after["line"]["names"]) == want_line)
-    supp_match = (_compact(after["support"]["names"]) == want_supp)
+    got_line = _compact(after["line"]["names"])
+    got_supp = _compact(after["support"]["names"])
+    # 2026-12-05 (T5): 用 multiset (Counter) 核验，防止引擎重排槽位顺序导致误判 mismatch
+    line_match = (_Counter(got_line) == _Counter(want_line))
+    supp_match = (_Counter(got_supp) == _Counter(want_supp))
+    drained_val = posted.get("drained") if isinstance(posted, dict) else None
     applied_ok = bool(posted.get("posted")) and line_match and supp_match
     res["ok"] = applied_ok
     res["applied"] = applied_ok
+    res["line_changed_requested"] = bool(line_counts)
+    res["support_changed_requested"] = bool(support_counts)
+    res["line_match"] = line_match
+    res["support_match"] = supp_match
     if not applied_ok:
+        extra = ""
+        if drained_val is False:
+            extra = " (command queue did not drain -- clock may be blocked by a modal popup)"
         res["error"] = (
-            "template edit post readback mismatch (posted=%s, line_match=%s, support_match=%s)"
-            % (bool(posted.get("posted")), line_match, supp_match)
+            "template edit post readback mismatch (posted=%s, drained=%s, line_match=%s, support_match=%s)%s"
+            % (bool(posted.get("posted")), drained_val, line_match, supp_match, extra)
         )
     return res
 

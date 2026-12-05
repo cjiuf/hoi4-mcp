@@ -397,6 +397,13 @@ class EconomyBuildMixin:
         c = self._c(tag)
         b = self._bld_by_key.get(building)
         if not b:
+            if str(building or "").strip().lower() in ("rail_way", "railway", "railways"):
+                raise KeyError(
+                    "no such state building type: %s -- railways use CRailwayProductionLine "
+                    "(not CBuildingProductionLine) and are not supported by add_construction; "
+                    "use supply_node, shift offense to Lv2+ rail corridors, or reduce local stacking"
+                    % building
+                )
             raise KeyError("no such building type: %s (see building_types)" % building)
         if sys.platform == "win32":
             # Real command channel on the PE build.  The queue IS readable now

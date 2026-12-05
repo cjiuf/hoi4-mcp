@@ -129,7 +129,10 @@ def _turn_execute_plan(a):
     "timeout_seconds is clamped to min(requested, HOI4_WAIT_MAX_S) (default 26s; set HOI4_WAIT_MAX_S <= client MCP timeout - 4s "
     "to avoid client -32001 disconnect while the game keeps advancing) "
     "and echoed in wait.timeout_seconds. "
-    "Pass respect_red_dots=false to bypass the red-dot gate for this wait only (wargoal/peace/Kernel Floor still force-pause).",
+    "Pass respect_red_dots=false to bypass the red-dot gate for this wait only (wargoal/peace/Kernel Floor still force-pause). "
+    "Red-dot ack rules: strict/auto_solvable codes require force=true (max snooze 7d); max_consecutive_acks=2; "
+    "max_acks_per_day=4 (pass force=true to break a paused same-day deadlock with <=7d cap); XP/PP cross-tier re-triggers; "
+    "FRONT_COLLAPSE auto-pauses when >=10 provinces lost in 7d or >=6 in one step.",
     dict(
         TAG_DEFAULT,
         max_days=_INT,
@@ -142,7 +145,7 @@ def _turn_execute_plan(a):
         ignore_red_dots={
             "type": "array",
             "items": {"type": "string"},
-            "description": "Optional non-strict red-dot codes to ignore during this wait only (e.g. ['IDLE_MIL','IDLE_DOCK','DEFICIT_OVER_TRAINING']); strict/crisis codes (PENDING_EVENT, NO_FOCUS, IDLE_RESEARCH, CB_AVAILABLE, SUPPLY_CRISIS, FUEL_ZERO) can never be ignored.",
+            "description": "Optional non-strict red-dot codes to ignore during this wait only (e.g. ['IDLE_MIL','IDLE_DOCK','DEFICIT_OVER_TRAINING']); strict/crisis codes (PENDING_EVENT, NO_FOCUS, IDLE_RESEARCH, CB_AVAILABLE, FRONT_COLLAPSE, SUPPLY_CRISIS, FUEL_ZERO) can never be ignored.",
         },
         autopilot=dict(
             _BOOL,

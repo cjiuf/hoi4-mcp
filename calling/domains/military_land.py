@@ -1622,12 +1622,14 @@ class MilitaryLandMixin:
 
     def deploy_to_border(self, target_tag, orders_group=None, include_unassigned=True, tag=None,
                          protect_borders=None, min_other_garrison=0,
-                         max_divisions=None, reserve_divisions=0):
+                         max_divisions=None, reserve_divisions=0,
+                         fill_reserve_hubs=True):
         import movemicro
         return movemicro.deploy_to_border(
             self, target_tag, orders_group, include_unassigned, tag,
             protect_borders=protect_borders, min_other_garrison=min_other_garrison,
             max_divisions=max_divisions, reserve_divisions=reserve_divisions,
+            fill_reserve_hubs=fill_reserve_hubs,
         )
 
     def attack_country(self, target_tag, mode="balanced", max_attacks=2, tag=None):

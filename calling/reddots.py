@@ -58,6 +58,7 @@ STRICT_CODES = frozenset({
     "IDLE_RESEARCH",
     "CB_AVAILABLE",
     "JUSTIFY_LOST",
+    "FRONT_COLLAPSE",
 })
 
 # 不可通过 wait_and_brief(ignore_red_dots=[...]) 静默的高危/严控项（D-25 安全底线）
@@ -153,6 +154,9 @@ DEFAULT_CONFIG = {
     "strict_max_snooze_days": 7,
     "max_acks_per_day": 4,
     "max_consecutive_acks": 2,
+    # 2026-12-05 (T10 战线失地熔断器): 战时 7 日净失地 >= 10 省或单拍骤失 >= 6 省即刻停表
+    "front_collapse_7d_loss": 10,
+    "front_collapse_step_loss": 6,
 }
 
 CONFIG = dict(DEFAULT_CONFIG)
@@ -219,6 +223,7 @@ def _load_persisted():
                 "active_justifying": set(st.get("active_justifying") or ()),
                 "lost_justifying": set(st.get("lost_justifying") or ()),
                 "last_date_raw": st.get("last_date_raw"),
+                "territory_ring": list(st.get("territory_ring") or ()),
             }
     except Exception:
         pass
@@ -239,6 +244,7 @@ def _save_persisted():
                 "active_justifying": sorted(st.get("active_justifying") or ()),
                 "lost_justifying": sorted(st.get("lost_justifying") or ()),
                 "last_date_raw": st.get("last_date_raw"),
+                "territory_ring": list(st.get("territory_ring") or ())[-16:],
             }
         _SS.ensure_parent(STATE_PATH)
         tmp = STATE_PATH + ".tmp"
@@ -266,6 +272,7 @@ def _get_state(g):
                 "active_justifying": set(),
                 "lost_justifying": set(),
                 "last_date_raw": None,
+                "territory_ring": [],
             }
             _STATES[k] = st
         return st
@@ -1419,6 +1426,38 @@ def _scan_raw_body(g, fast=False):
     except Exception:
         pass
 
+    # 2026-12-05 (T10): 战时领土失地断路器（FRONT_COLLAPSE，仅战时且控制图可读时轻扫，0 注入）
+    try:
+        if at_war and date_raw is not None:
+            fc_info = _check_territory_loss(
+                g, tag=tag, date_raw=date_raw, ring=st.setdefault("territory_ring", [])
+            )
+            if fc_info and fc_info.get("triggered"):
+                loss_7d = int(fc_info["loss_7d"])
+                step_loss = int(fc_info["step_loss"])
+                win_d = int(fc_info["window_days"])
+                cur_cnt = int(fc_info["current_provs"])
+                base_cnt = int(fc_info["base_provs"])
+                tier_val = max(1, (max(loss_7d, step_loss) // 5) + 1)
+                items.append(_make_item(
+                    "FRONT_COLLAPSE",
+                    "战线大规模失地熔断：近 %d 天净丢 %d 省（单拍骤丢 %d 省，当前实控 %d 省 / 基准 %d 省）"
+                    % (win_d, loss_7d, step_loss, cur_cnt, base_cnt),
+                    fc_info,
+                    [
+                        "立即调用 hoi4_inspect(queries=[{'topic':'front_topology'}]) 定位失血战区与补给/空域缺口",
+                        "调集预备队固守防线或收缩至补给线后再推进；确认知悉并处置后可 ack_red_dot(code='FRONT_COLLAPSE', force=True, reason=...)",
+                    ],
+                    severity="strict",
+                    tier=tier_val,
+                    signature="FRONT_COLLAPSE:%d:%d:%d" % (cur_cnt, loss_7d, step_loss),
+                ))
+        elif not at_war:
+            # 和平期清空战时失地快照，避免和平割地/和会吞并残留影响下场战争
+            st.setdefault("territory_ring", []).clear()
+    except Exception:
+        pass
+
     return {
         "ok": True,
         "tag": tag,
@@ -1426,6 +1465,91 @@ def _scan_raw_body(g, fast=False):
         "date_raw": date_raw,
         "at_war": at_war,
         "items": items,
+    }
+
+
+def _read_controlled_land_count(g, tag):
+    """纯只读统计本国当前实时控制的陆地省数量（Win32 fastmem 约 4.9ms；不可用返回 None）。"""
+    try:
+        import mapdata as _md
+        cmap = _md.province_controller_map(g)
+        if not cmap:
+            return None
+        tag_u = str(tag or "").upper()
+        ptype = None
+        try:
+            _, ptype = _md.load_definitions()
+        except Exception:
+            ptype = None
+        if ptype:
+            return sum(1 for pid, owner in cmap.items() if owner == tag_u and ptype.get(pid) == "land")
+        return sum(1 for _pid, owner in cmap.items() if owner == tag_u)
+    except Exception:
+        return None
+
+
+def _check_territory_loss(g, tag, date_raw, ring, *, loss_7d_thresh=None, step_loss_thresh=None):
+    """更新 14 日轻量实控省数环并判断是否触发战线失地熔断（供 reddots 与 autopilot 共用）。"""
+    if date_raw is None:
+        return None
+    cur_cnt = _read_controlled_land_count(g, tag)
+    if cur_cnt is None:
+        return None
+    day_idx = int(date_raw) // 24
+    l7_th = int(CONFIG.get("front_collapse_7d_loss", 10) if loss_7d_thresh is None else loss_7d_thresh)
+    st_th = int(CONFIG.get("front_collapse_step_loss", 6) if step_loss_thresh is None else step_loss_thresh)
+
+    # 读档日期倒退时自动重置环，避免旧档省数误触发
+    if ring and day_idx < int(ring[-1][0]):
+        ring.clear()
+
+    prev_cnt = int(ring[-1][2]) if ring else cur_cnt
+    step_loss = max(0, prev_cnt - cur_cnt)
+
+    # 写入/更新当日快照（同一天只保留该日进入时的峰值或最新值：保留最新值以反映当日实时失地，
+    # 但同一天首次记录保留在前一条供单拍骤丢比对）
+    entry = [day_idx, int(date_raw), int(cur_cnt)]
+    if not ring:
+        ring.append(entry)
+    elif int(ring[-1][0]) == day_idx:
+        # 同一天内仅在省数变化时更新最新值，但用 ring[-1] 之前的历史算 7d
+        ring[-1] = entry
+    else:
+        ring.append(entry)
+        # 只保留最近 14 天
+        cutoff = day_idx - 14
+        del ring[:-16]
+        while len(ring) > 2 and int(ring[0][0]) < cutoff:
+            ring.pop(0)
+
+    if len(ring) < 2 and step_loss < st_th:
+        return {
+            "triggered": False,
+            "current_provs": int(cur_cnt),
+            "base_provs": int(cur_cnt),
+            "loss_7d": 0,
+            "step_loss": int(step_loss),
+            "window_days": 0,
+        }
+
+    # 在近 7 天窗口内取最高实控省数（最接近 7 天前的基准与窗口内峰值取大者，防止前 3 天推 2 省后 4 天崩 12 省被抵消）
+    win_entries = [x for x in ring[:-1] if (day_idx - int(x[0])) <= 7]
+    if not win_entries:
+        win_entries = [ring[0]]
+    base_entry = max(win_entries, key=lambda x: int(x[2]))
+    base_cnt = int(base_entry[2])
+    win_days = max(1, day_idx - int(base_entry[0])) if int(base_entry[0]) < day_idx else 0
+    loss_7d = max(0, base_cnt - cur_cnt)
+    triggered = bool((l7_th > 0 and loss_7d >= l7_th) or (st_th > 0 and step_loss >= st_th))
+    return {
+        "triggered": triggered,
+        "current_provs": int(cur_cnt),
+        "base_provs": int(base_cnt),
+        "loss_7d": int(loss_7d),
+        "step_loss": int(step_loss),
+        "window_days": int(win_days),
+        "threshold_7d": l7_th,
+        "threshold_step": st_th,
     }
 
 
@@ -1454,6 +1578,7 @@ def _is_acked(item, acks, now_date_raw):
         "OBSOLETE_LINE",
         "CB_AVAILABLE",
         "JUSTIFY_LOST",
+        "FRONT_COLLAPSE",
     ):
         if rec.get("signature") != item.get("signature"):
             return False
@@ -1660,20 +1785,27 @@ def ack(g, code, reason, snooze_days=None, force=False, persist=True):
                 daily_log.pop(k_old, None)
         today_codes = list(daily_log.get(day_bucket) or [])
         max_per_day = int(CONFIG.get("max_acks_per_day", 4))
+        budget_override = False
         if code not in today_codes and len(today_codes) >= max_per_day:
-            return {
-                "ok": False,
-                "blocked_by": "ack_budget_exceeded",
-                "code": code,
-                "acked_today": today_codes,
-                "max_acks_per_day": max_per_day,
-                "error": (
-                    "今日已签收 %d 项红点 [%s]，达到单日上限 %d！禁止批量刷 ack_red_dot 绕过门禁，"
-                    "请先实际调用工具解决剩余红点（如 hoi4_housekeep / hoi4_upgrade_template_preset / "
-                    "hoi4_rebalance_production）。"
-                    % (len(today_codes), ", ".join(today_codes), max_per_day)
-                ),
-            }
+            if not force:
+                return {
+                    "ok": False,
+                    "blocked_by": "ack_budget_exceeded",
+                    "code": code,
+                    "acked_today": today_codes,
+                    "max_acks_per_day": max_per_day,
+                    "error": (
+                        "今日已签收 %d 项红点 [%s]，达到单日上限 %d！禁止批量刷 ack_red_dot 绕过门禁，"
+                        "请先实际调用工具解决剩余红点（如 hoi4_housekeep / hoi4_upgrade_template_preset / "
+                        "hoi4_rebalance_production）。若因游戏暂停且同日爆发多项无法立解的严控红点导致日期冻结死锁，"
+                        "可显式传 force=True（最多豁免 %d 天）临时解锁。"
+                        % (len(today_codes), ", ".join(today_codes), max_per_day, int(CONFIG["strict_max_snooze_days"]))
+                    ),
+                }
+            # 2026-12-05 (T7 暂停日死锁防呆): 显式 force=True 允许突破单日 4 项硬上限解死锁，
+            # 但强制将豁免期压回 strict_max_snooze_days (7 天) 防滥用。
+            budget_override = True
+            days = min(days, int(CONFIG["strict_max_snooze_days"]))
 
         streaks = st.setdefault("ack_streaks", {})
         cur_streak = int(streaks.get(code) or 0)
@@ -1727,6 +1859,11 @@ def ack(g, code, reason, snooze_days=None, force=False, persist=True):
         if code == "JUSTIFY_LOST" and matched:
             for tgt_l in (matched.get("detail") or {}).get("targets") or []:
                 st.setdefault("lost_justifying", set()).discard(tgt_l)
+        # 签收 FRONT_COLLAPSE 时以当前实控省数重新锚定基线，止血后不再重复报警，继续大失血则立刻复发
+        if code == "FRONT_COLLAPSE" and matched:
+            _cur_p = (matched.get("detail") or {}).get("current_provs")
+            if _cur_p is not None and now_raw is not None:
+                st["territory_ring"] = [[int(now_raw) // 24, int(now_raw), int(_cur_p)]]
 
         expire_raw = (int(now_raw) + days * 24) if now_raw is not None else None
         rec = {
@@ -1734,6 +1871,7 @@ def ack(g, code, reason, snooze_days=None, force=False, persist=True):
             "reason": reason_s,
             "snooze_days": days,
             "force": bool(force),
+            "budget_override": bool(budget_override),
             "tier": matched["tier"] if matched else 1,
             "signature": matched["signature"] if matched else ("%s:manual" % code),
             "ack_date_raw": now_raw,
@@ -1752,8 +1890,20 @@ def ack(g, code, reason, snooze_days=None, force=False, persist=True):
             "ok": True,
             "acked": rec,
             "matched_active": matched is not None,
+            "budget_override": bool(budget_override),
             "daily_ack_used": len(today_codes),
             "daily_ack_limit": max_per_day,
+            "rules_hint": (
+                "strict/auto_solvable max snooze=%dd (force=true); max_consecutive_acks=%d; "
+                "max_acks_per_day=%d (force=true overrides freeze deadlock with <=%dd cap); "
+                "XP/PP cross-tier auto re-triggers"
+                % (
+                    int(CONFIG["strict_max_snooze_days"]),
+                    int(CONFIG["max_consecutive_acks"]),
+                    max_per_day,
+                    int(CONFIG["strict_max_snooze_days"]),
+                )
+            ),
             "remaining_blocking": [
                 x["code"] for x in (ev.get("blocking") or []) if x["code"] != code
             ],

@@ -956,10 +956,17 @@ def diagnose_supply_bottlenecks(
                 )
         elif rail_max <= 1:
             cause = "low_rail_level"
-            suggested = (
-                "该州铁路最高仅 Lv%d：建议 add_construction(state=%d, building='rail_way') 升级铁路并暂控驻军"
-                % (rail_max, sid)
-            )
+            if safe_sid and safe_sid != sid:
+                suggested = (
+                    "该州铁路最高仅 Lv%d（工具链暂不支持自动建铁路）：建议优先改走相邻 Lv2+ 铁路走廊、"
+                    "使用 add_construction(state=%d, building='supply_node')，或将多余师暂撤至安全州%d(%s)"
+                    % (rail_max, sid, safe_sid, safe_name)
+                )
+            else:
+                suggested = (
+                    "该州铁路最高仅 Lv%d（工具链暂不支持自动建铁路）：建议改走相邻 Lv2+ 铁路走廊、"
+                    "建 supply_node 或抽调多余驻军" % rail_max
+                )
         else:
             cause = "overstacked"
             if safe_sid and safe_sid != sid:

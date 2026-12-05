@@ -684,20 +684,22 @@ def _live_side_provinces(g, own_tag, enemy_tag):
     enemy_u = str(enemy_tag or "").upper()
     mine = set(sum(owned_provinces(g, own_u).values(), []))
     theirs = set(sum(owned_provinces(g, enemy_u).values(), []))
+    cmap_ok = False
     try:
         import mapdata as _md
         cmap = _md.province_controller_map(g) or {}
         if cmap:
-            mine_c = {int(pid) for pid, t in cmap.items() if str(t or "").upper() == own_u}
-            theirs_c = {int(pid) for pid, t in cmap.items() if str(t or "").upper() == enemy_u}
-            if mine_c:
-                mine = mine_c
-            if theirs_c:
-                theirs = theirs_c
+            cmap_ok = True
+            mine = {int(pid) for pid, t in cmap.items() if str(t or "").upper() == own_u}
+            theirs = {int(pid) for pid, t in cmap.items() if str(t or "").upper() == enemy_u}
     except Exception:
         pass
 
     prov_area = {}
+    # 2026-12-05 (T4 根治): 只要实时控制图有效读出，已亡国/全境被占的敌国 (theirs==set())
+    # 绝不再静默回退到战前静态 owned_provinces，彻底消除 ROM/POL 等已灭亡敌国的幽灵前线误报！
+    if cmap_ok and (not mine or not theirs):
+        return mine, theirs, prov_area
     if p is not None and hasattr(g, "province_ptr"):
         def _read_area(pid):
             if pid in prov_area:
